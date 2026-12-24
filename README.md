@@ -9,7 +9,7 @@
 <h1 align="center">Superintelligence 4</h1>
 
 <p align="center">
-  1.02B frontier reasoning language model.
+  1.02B flagship SOTA frontier reasoning language model.
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  Superintelligence 4 is the fourth model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
+  Superintelligence 4 is the flagship model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
 </p>
 
 ## Architecture
