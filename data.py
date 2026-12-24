@@ -34,7 +34,8 @@ class Source:
 
 
 SOURCES: dict[str, Source] = {
-    "fineweb_edu": Source("fineweb_edu", "HuggingFaceFW/fineweb-edu", "sample-100BT", "train", ("text",)),
+    "fineweb_edu": Source("fineweb_edu", "HuggingFaceFW/fineweb-edu", "sample-350BT", "train", ("text",)),
+    "stackv2_edu": Source("stackv2_edu", "common-pile/stackv2_edu_filtered", None, "train", ("text",)),
     "openwebmath": Source("openwebmath", "open-web-math/open-web-math", None, "train", ("text",)),
     "code_reasoning": Source("code_reasoning", "nvidia/OpenCodeReasoning", "split_0", "split_0", ("input", "output")),
     "arxiv": Source("arxiv", "hf://datasets/common-pile/arxiv_papers_filtered/arxiv-papers-*.json.gz", None, "train", ("text",), builder="json"),
@@ -53,31 +54,35 @@ SOURCES: dict[str, Source] = {
 EVAL_SOURCE = Source("wikitext_val", "Salesforce/wikitext", "wikitext-103-raw-v1", "validation", ("text",))
 
 PHASE_1: dict[str, float] = {
-    "fineweb_edu": 0.55,
-    "cosmopedia": 0.12,
+    "fineweb_edu": 0.50,
+    "cosmopedia": 0.10,
+    "stackv2_edu": 0.10,
     "finemath": 0.08,
-    "code_reasoning": 0.06,
     "openwebmath": 0.05,
-    "wiki": 0.05,
+    "wiki": 0.04,
     "stackexchange": 0.04,
-    "arxiv": 0.025,
-    "algebraic": 0.025,
+    "pes2o": 0.03,
+    "arxiv": 0.02,
+    "algebraic": 0.02,
+    "code_reasoning": 0.02,
 }
 
 PHASE_2: dict[str, float] = {
-    "fineweb_edu": 0.34,
+    "fineweb_edu": 0.30,
     "finemath": 0.18,
     "openwebmath": 0.08,
-    "cosmopedia": 0.08,
+    "cosmopedia": 0.07,
+    "stackv2_edu": 0.06,
     "natural_reasoning": 0.07,
     "nemotron_math": 0.07,
     "nemotron_code": 0.05,
     "code_reasoning": 0.04,
     "nemotron_science": 0.03,
-    "stackexchange": 0.02,
-    "algebraic": 0.02,
-    "arxiv": 0.01,
-    "wiki": 0.01,
+    "pes2o": 0.015,
+    "stackexchange": 0.015,
+    "algebraic": 0.01,
+    "arxiv": 0.005,
+    "wiki": 0.005,
 }
 
 
