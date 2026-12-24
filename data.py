@@ -31,6 +31,7 @@ class Source:
     gated: bool = False
     builder: str | None = None
     columns: tuple[str, ...] | None = None
+    exclude_files: tuple[str, ...] = ()
 
 
 SOURCES: dict[str, Source] = {
@@ -42,7 +43,21 @@ SOURCES: dict[str, Source] = {
     "wiki": Source("wiki", "allenai/dolmino-mix-1124", "wiki", "train", ("text",)),
     "stackexchange": Source("stackexchange", "allenai/dolmino-mix-1124", "stackexchange", "train", ("text",)),
     "pes2o": Source("pes2o", "allenai/dolmino-mix-1124", "pes2o", "train", ("text",)),
-    "algebraic": Source("algebraic", "typeof/algebraic-stack", None, "train", ("text",), columns=("text",)),
+    "algebraic": Source(
+        "algebraic",
+        "typeof/algebraic-stack",
+        None,
+        "train",
+        ("text",),
+        columns=("text",),
+        exclude_files=(
+            "github-MATLAB-train-0001.parquet",
+            "github-MATLAB-train-0002.parquet",
+            "github-MATLAB-train-0003.parquet",
+            "github-coq-train-0001.parquet",
+            "github-coq-train-0002.parquet",
+        ),
+    ),
     "finemath": Source("finemath", "HuggingFaceTB/finemath", "finemath-3plus", "train", ("text",)),
     "natural_reasoning": Source("natural_reasoning", "facebook/natural_reasoning", None, "train", ("question", "reference_answer", "responses")),
     "cosmopedia": Source("cosmopedia", "HuggingFaceTB/cosmopedia", "web_samples_v2", "train", ("text",)),
@@ -133,6 +148,7 @@ def _source_files(source: Source, data_dir: str) -> tuple[list[str], str]:
                 and cached.get("split") == source.split
                 and cached.get("files")
                 and cached.get("builder")
+                and not any(ex in p for p in cached["files"] for ex in source.exclude_files)
             ):
                 result = (list(cached["files"]), str(cached["builder"]))
                 _RESOLVED_FILES[key] = result
@@ -147,6 +163,8 @@ def _source_files(source: Source, data_dir: str) -> tuple[list[str], str]:
     if isinstance(files, dict):
         files = files.get(source.split)
     files = list(files or [])
+    if source.exclude_files:
+        files = [f for f in files if not any(ex in f for ex in source.exclude_files)]
     if not files:
         raise ValueError(f"no data files found for {source.name}")
     detected_builder = source.builder or getattr(builder, "name", None)
