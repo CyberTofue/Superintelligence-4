@@ -9,7 +9,7 @@
 <h1 align="center">Superintelligence 4</h1>
 
 <p align="center">
-  A 1.02B reasoning language model with a state-of-the-art architecture, built from scratch in PyTorch.
+  1.02B frontier reasoning language model.
 </p>
 
 <p align="center">
