@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg?v=2" alt="Superintelligence" width="84" />
+  <img src="assets/logo.svg?v=3" alt="Superintelligence" width="84" />
 </p>
 
 <h1 align="center">Superintelligence 4</h1>
