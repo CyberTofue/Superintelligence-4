@@ -1,12 +1,20 @@
-# Superintelligence 4
+<p align="center">
+  <img src="assets/logo.svg" alt="Superintelligence" width="84" />
+</p>
 
-![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)
-![PyTorch](https://img.shields.io/badge/pytorch-2.4%2B-ee4c2c)
-![Params](https://img.shields.io/badge/params-1.02B-d97706)
-![Context](https://img.shields.io/badge/context-16K-0284c7)
-![License](https://img.shields.io/badge/license-Apache--2.0-65a30d)
+<h1 align="center">Superintelligence 4</h1>
 
-A 1.02B reasoning language model with a state-of-the-art architecture, built from scratch in PyTorch.
+<p align="center">
+  A 1.02B reasoning language model with a state-of-the-art architecture, built from scratch in PyTorch.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python" />
+  <img src="https://img.shields.io/badge/pytorch-2.4%2B-ee4c2c" alt="PyTorch" />
+  <img src="https://img.shields.io/badge/params-1.02B-d97706" alt="Params" />
+  <img src="https://img.shields.io/badge/context-16K-0284c7" alt="Context" />
+  <img src="https://img.shields.io/badge/license-Apache--2.0-65a30d" alt="License" />
+</p>
 
 Superintelligence 4 is the fourth model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
 

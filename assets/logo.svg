@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#070B14"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#818CF8" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#C084FC" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="star" x1="24" y1="24" x2="104" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="52%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+    <linearGradient id="orbit" x1="20" y1="20" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#C084FC" stop-opacity="0.45"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#818CF8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#070B14" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="url(#rim)" stroke-width="2"/>
+  <circle cx="64" cy="64" r="44" fill="url(#glow)"/>
+  <polygon points="64,20 95,33 108,64 95,95 64,108 33,95 20,64 33,33" stroke="url(#orbit)" stroke-width="1.25" fill="none"/>
+  <path d="M64 24 C67.5 47 81 60.5 104 64 C81 67.5 67.5 81 64 104 C60.5 81 47 67.5 24 64 C47 60.5 60.5 47 64 24 Z" fill="url(#star)"/>
+  <path d="M64 39 C66 53 75 62 89 64 C75 66 66 75 64 89 C62 75 53 66 39 64 C53 62 62 53 64 39 Z" fill="#0B1020" fill-opacity="0.38"/>
+  <polygon points="64,51 77,64 64,77 51,64" fill="#F8FAFC"/>
+  <circle cx="64" cy="20" r="2.6" fill="#38BDF8"/>
+  <circle cx="108" cy="64" r="2.6" fill="#818CF8"/>
+  <circle cx="64" cy="108" r="2.6" fill="#C084FC"/>
+  <circle cx="20" cy="64" r="2.6" fill="#818CF8"/>
+</svg>
