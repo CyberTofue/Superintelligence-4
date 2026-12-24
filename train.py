@@ -97,7 +97,7 @@ def _orthogonalize(G: torch.Tensor, steps: int = 5, ortho: str = "polar_switch")
 
 
 class Muon(optim.Optimizer):
-    def __init__(self, params, lr: float = 4e-4, momentum: float = 0.95, weight_decay: float = 0.1, nesterov: bool = True, ns_steps: int = 5, cautious_wd: bool = True, ortho: str = "polar_switch"):
+    def __init__(self, params, lr: float = 4e-4, momentum: float = 0.95, weight_decay: float = 0.1, nesterov: bool = True, ns_steps: int = 5, cautious_wd: bool = True, ortho: str = "polar_switch", normuon: bool = True, beta2: float = 0.95):
         defaults = dict(
             lr=lr,
             momentum=momentum,
@@ -106,6 +106,8 @@ class Muon(optim.Optimizer):
             ns_steps=ns_steps,
             cautious_wd=cautious_wd,
             ortho=ortho,
+            normuon=normuon,
+            beta2=beta2,
         )
         super().__init__(params, defaults)
         for group in self.param_groups:
@@ -125,6 +127,8 @@ class Muon(optim.Optimizer):
             wd = group["weight_decay"]
             cautious_wd = group.get("cautious_wd", False)
             ortho = group.get("ortho", "polar_switch")
+            normuon = group.get("normuon", True)
+            beta2 = group.get("beta2", 0.95)
             for p in group["params"]:
                 if p.grad is None:
                     continue
@@ -136,6 +140,16 @@ class Muon(optim.Optimizer):
                 buf.mul_(momentum).add_(g)
                 update = g.add(buf, alpha=momentum) if group["nesterov"] else buf
                 update = _orthogonalize(update, group["ns_steps"], ortho=ortho)
+                if normuon:
+                    if "second_momentum_buffer" not in state:
+                        state["second_momentum_buffer"] = torch.zeros_like(p[..., 0:1])
+                    v_buf = state["second_momentum_buffer"]
+                    vnorm = update.float().norm(dim=(-2, -1), keepdim=True)
+                    v_mean = torch.mean(update.float() * update.float(), dim=-1, keepdim=True).to(v_buf.dtype)
+                    v_buf.lerp_(v_mean, 1.0 - beta2)
+                    scaled = update.float() / v_buf.float().sqrt().add_(1e-10)
+                    vnorm_new = scaled.norm(dim=(-2, -1), keepdim=True)
+                    update = (scaled * (vnorm / vnorm_new.add_(1e-10))).to(update.dtype)
                 update = update * (0.2 * math.sqrt(max(p.size(0), p.size(1))))
                 if wd:
                     if cautious_wd:
@@ -210,6 +224,8 @@ def build_optimizers(model: Model, cfg: Config) -> tuple[Muon, optim.AdamW]:
         ns_steps=getattr(cfg, "muon_ns_steps", 5),
         cautious_wd=bool(getattr(cfg, "muon_cautious_wd", True)),
         ortho=str(getattr(cfg, "muon_ortho", "polar_switch")),
+        normuon=bool(getattr(cfg, "muon_normuon", True)),
+        beta2=float(getattr(cfg, "muon_beta2", 0.95)),
     )
     adam_kwargs = {"fused": True} if (_ADAMW_HAS_FUSED and all_adam_cuda and (adam_decay or adam_nodecay)) else {}
     adam = optim.AdamW(
@@ -239,7 +255,7 @@ def _lr_multiplier(step: int, total_steps: int, warmup_steps: int, min_ratio: fl
         if step <= stable_end:
             return 1.0
         progress = min(1.0, max(0.0, (step - stable_end) / max(1, total_steps - stable_end)))
-        return min_ratio + (1.0 - min_ratio) * (1.0 - progress)
+        return min_ratio + (1.0 - min_ratio) * (1.0 - math.sqrt(progress))
     progress = min(1.0, max(0.0, (step - warmup_steps) / (total_steps - warmup_steps)))
     return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
 
@@ -441,7 +457,7 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
         ddp_kwargs = {"device_ids": [local_rank]} if device.type == "cuda" else {}
         train_model = DDP(train_model, **ddp_kwargs)
     use_flex = use_compile
-    use_mtp = raw_model.mtp is not None and float(getattr(cfg, "mtp_loss_weight", 0.0)) > 0.0
+    use_mtp = getattr(raw_model, "mtp", None) is not None and float(getattr(cfg, "mtp_loss_weight", 0.0)) > 0.0
     mtp_weight = float(getattr(cfg, "mtp_loss_weight", 0.1))
     rank_seed_offset = start_step + rank * 100_003
     data_iter = iter(build_loader(cfg, tok, start_tokens=tokens_seen // world, seed_offset=rank_seed_offset))
