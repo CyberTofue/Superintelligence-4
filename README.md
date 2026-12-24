@@ -16,7 +16,9 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-65a30d" alt="License" />
 </p>
 
-Superintelligence 4 is the fourth model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
+<p align="center">
+  Superintelligence 4 is the fourth model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
+</p>
 
 ## Architecture
 
