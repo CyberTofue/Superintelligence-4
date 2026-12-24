@@ -1,0 +1,296 @@
+import json
+import os
+import torch
+from checkpoints import FORMAT, TOKENIZER_NAME, stage_complete, stage_paths
+from config import Config
+
+_WRAPPER_PY = """import torch
+import torch.nn.functional as F
+from types import SimpleNamespace
+from transformers import GenerationMixin, PretrainedConfig, PreTrainedModel
+from transformers.modeling_outputs import CausalLMOutputWithPast
+
+
+class ReasoningLMConfig(PretrainedConfig):
+    model_type = "reasoning_lm"
+
+    def __init__(
+        self,
+        vocab_size=32064,
+        hidden_size=1536,
+        num_hidden_layers=32,
+        num_attention_heads=12,
+        num_key_value_heads=4,
+        intermediate_size=4608,
+        max_position_embeddings=16384,
+        rope_theta=1000000.0,
+        rope_local_theta=10000.0,
+        sliding_window=1024,
+        global_attention_every=4,
+        final_logit_softcapping=30.0,
+        qk_norm=True,
+        sandwich_norm=True,
+        value_residual=True,
+        gated_attention=True,
+        mhc_streams=4,
+        mhc_sinkhorn_iters=20,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.vocab_size = vocab_size
+        self.hidden_size = hidden_size
+        self.num_hidden_layers = num_hidden_layers
+        self.num_attention_heads = num_attention_heads
+        self.num_key_value_heads = num_key_value_heads
+        self.intermediate_size = intermediate_size
+        self.max_position_embeddings = max_position_embeddings
+        self.rope_theta = rope_theta
+        self.rope_local_theta = rope_local_theta
+        self.sliding_window = sliding_window
+        self.global_attention_every = global_attention_every
+        self.final_logit_softcapping = final_logit_softcapping
+        self.qk_norm = qk_norm
+        self.sandwich_norm = sandwich_norm
+        self.value_residual = value_residual
+        self.gated_attention = gated_attention
+        self.mhc_streams = mhc_streams
+        self.mhc_sinkhorn_iters = mhc_sinkhorn_iters
+
+
+class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
+    config_class = ReasoningLMConfig
+    _tied_weights_keys = ["inner.lm_head.weight"]
+    _supports_cache_class = False
+
+    def __init__(self, config):
+        super().__init__(config)
+        cfg = SimpleNamespace(
+            vocab_size=config.vocab_size,
+            d_model=config.hidden_size,
+            n_layers=config.num_hidden_layers,
+            n_heads=config.num_attention_heads,
+            n_kv_heads=config.num_key_value_heads,
+            d_ff=config.intermediate_size,
+            max_seq_len=config.max_position_embeddings,
+            rope_theta=config.rope_theta,
+            rope_local_theta=getattr(config, "rope_local_theta", config.rope_theta),
+            sliding_window=config.sliding_window,
+            global_attention_every=config.global_attention_every,
+            logit_softcap=config.final_logit_softcapping,
+            tie_embeddings=bool(getattr(config, "tie_word_embeddings", True)),
+            qk_norm=bool(getattr(config, "qk_norm", True)),
+            sandwich_norm=bool(getattr(config, "sandwich_norm", False)),
+            value_residual=bool(getattr(config, "value_residual", False)),
+            gated_attention=bool(getattr(config, "gated_attention", False)),
+            mhc_streams=int(getattr(config, "mhc_streams", 1)),
+            mhc_sinkhorn_iters=int(getattr(config, "mhc_sinkhorn_iters", 20)),
+            use_mtp=False,
+            mtp_depth=0,
+            grad_checkpointing=False,
+            dropout=0.0,
+        )
+        self.inner = Model(cfg)
+        self.post_init()
+
+    def get_input_embeddings(self):
+        return self.inner.tok_emb
+
+    def set_input_embeddings(self, value):
+        self.inner.tok_emb = value
+
+    def get_output_embeddings(self):
+        return getattr(self.inner, "lm_head", self.inner.tok_emb)
+
+    def set_output_embeddings(self, value):
+        if hasattr(self.inner, "lm_head"):
+            self.inner.lm_head = value
+
+    def prepare_inputs_for_generation(self, input_ids, past_key_values=None, use_cache=True, **kwargs):
+        max_len = self.config.max_position_embeddings
+        valid_past = (
+            isinstance(past_key_values, (list, tuple))
+            and len(past_key_values) == len(self.inner.layers)
+        )
+        if valid_past and past_key_values[0][0].shape[2] < max_len:
+            input_ids = input_ids[:, -1:]
+        else:
+            past_key_values = None
+            if input_ids.shape[1] > max_len:
+                input_ids = input_ids[:, -max_len:]
+        return {"input_ids": input_ids, "past_key_values": past_key_values, "use_cache": use_cache}
+
+    def forward(self, input_ids=None, labels=None, attention_mask=None, past_key_values=None, use_cache=None, **kwargs):
+        if input_ids is None:
+            raise ValueError("input_ids must be provided")
+        valid_past = (
+            isinstance(past_key_values, (list, tuple))
+            and len(past_key_values) == len(self.inner.layers)
+        )
+        past = past_key_values if valid_past else None
+        want_cache = bool(use_cache) if use_cache is not None else False
+        if want_cache:
+            logits, present_kv = self.inner(input_ids, past_key_values=past, use_cache=True)
+        else:
+            logits = self.inner(input_ids, past_key_values=past, use_cache=False)
+            present_kv = None
+        loss = None
+        if labels is not None:
+            shift_logits = logits[:, :-1, :].contiguous()
+            shift_labels = labels[:, 1:].contiguous()
+            loss = F.cross_entropy(
+                shift_logits.view(-1, shift_logits.size(-1)),
+                shift_labels.view(-1),
+                ignore_index=-100,
+            )
+        return CausalLMOutputWithPast(loss=loss, logits=logits, past_key_values=present_kv)
+"""
+
+
+def _strip_compile_prefix(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    out = {}
+    for k, v in state.items():
+        if k.startswith("module."):
+            k = k[len("module.") :]
+        if k.startswith("_orig_mod."):
+            k = k[len("_orig_mod.") :]
+        out[k] = v
+    return out
+
+
+def to_hf_state_dict(state: dict[str, torch.Tensor], tie_embeddings: bool = True) -> dict[str, torch.Tensor]:
+    clean = _strip_compile_prefix(state)
+    out: dict[str, torch.Tensor] = {}
+    seen_ptrs: set[int] = set()
+    for key, value in clean.items():
+        if key.startswith("mtp."):
+            continue
+        if tie_embeddings and key == "lm_head.weight":
+            continue
+        tensor = value.detach().cpu().contiguous()
+        if tensor.numel() > 0:
+            ptr = tensor.data_ptr()
+            if ptr in seen_ptrs:
+                continue
+            seen_ptrs.add(ptr)
+        out[f"inner.{key}"] = tensor
+    return out
+
+
+def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: bool = True) -> None:
+    defaults = vars(Config())
+    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    if isinstance(payload, dict) and "model" in payload:
+        state = payload["model"]
+        cfg = payload.get("config") or payload.get("cfg") or {}
+        tokenizer_name = payload.get("tokenizer", TOKENIZER_NAME)
+        ckpt_format = payload.get("format", FORMAT)
+    else:
+        state = payload
+        cfg = {}
+        tokenizer_name = TOKENIZER_NAME
+        ckpt_format = FORMAT
+    if not isinstance(cfg, dict):
+        cfg = vars(cfg)
+    merged = {**defaults, **{k: v for k, v in cfg.items() if v is not None}}
+    tie_emb = bool(merged["tie_embeddings"])
+    os.makedirs(output_dir, exist_ok=True)
+    hf_state = to_hf_state_dict(state, tie_embeddings=tie_emb)
+    safe_path = os.path.join(output_dir, "model.safetensors")
+    bin_path = os.path.join(output_dir, "pytorch_model.bin")
+    try:
+        from safetensors.torch import save_file
+        save_file(hf_state, safe_path)
+        if os.path.exists(bin_path):
+            os.remove(bin_path)
+    except ImportError:
+        torch.save(hf_state, bin_path)
+        if os.path.exists(safe_path):
+            os.remove(safe_path)
+    here = os.path.dirname(os.path.abspath(__file__))
+    model_src_path = os.path.join(here, "model.py")
+    if not os.path.exists(model_src_path):
+        raise FileNotFoundError(f"Required source file missing for export: {model_src_path}")
+    with open(model_src_path, "r", encoding="utf-8") as rf:
+        model_src = rf.read()
+    with open(os.path.join(output_dir, "modeling_reasoning_lm.py"), "w", encoding="utf-8") as f:
+        f.write(model_src.rstrip() + "\n\n" + _WRAPPER_PY)
+    for fname in ("model.py", "config.py"):
+        src = os.path.join(here, fname)
+        dst = os.path.join(output_dir, fname)
+        if not os.path.exists(src):
+            raise FileNotFoundError(f"Required source file missing for export: {src}")
+        with open(src, "r", encoding="utf-8") as rf, open(dst, "w", encoding="utf-8") as wf:
+            wf.write(rf.read())
+    first_dtype = next((str(t.dtype).removeprefix("torch.") for t in hf_state.values()), "float32")
+    config = {
+        "architectures": ["ReasoningLMForCausalLM"],
+        "model_type": "reasoning_lm",
+        "dtype": first_dtype,
+        "auto_map": {
+            "AutoConfig": "modeling_reasoning_lm.ReasoningLMConfig",
+            "AutoModelForCausalLM": "modeling_reasoning_lm.ReasoningLMForCausalLM",
+        },
+        "vocab_size": merged["vocab_size"],
+        "hidden_size": merged["d_model"],
+        "num_hidden_layers": merged["n_layers"],
+        "num_attention_heads": merged["n_heads"],
+        "num_key_value_heads": merged["n_kv_heads"],
+        "intermediate_size": merged["d_ff"],
+        "max_position_embeddings": merged["max_seq_len"],
+        "rope_theta": merged["rope_theta"],
+        "rope_local_theta": merged["rope_local_theta"],
+        "sliding_window": merged["sliding_window"],
+        "global_attention_every": merged["global_attention_every"],
+        "final_logit_softcapping": merged["logit_softcap"],
+        "tie_word_embeddings": tie_emb,
+        "qk_norm": bool(merged["qk_norm"]),
+        "sandwich_norm": bool(merged["sandwich_norm"]),
+        "value_residual": bool(merged["value_residual"]),
+        "gated_attention": bool(merged["gated_attention"]),
+        "mhc_streams": int(merged["mhc_streams"]),
+        "mhc_sinkhorn_iters": int(merged["mhc_sinkhorn_iters"]),
+        "tokenizer_name_or_path": tokenizer_name,
+        "checkpoint_format": ckpt_format,
+    }
+    with open(os.path.join(output_dir, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+    if save_tokenizer:
+        try:
+            from tokenizer import load_tokenizer
+            load_tokenizer(tokenizer_name, data_dir=merged["data_dir"]).save_pretrained(output_dir)
+        except Exception as exc:
+            print(f"[export] warning: tokenizer save failed: {exc}")
+            with open(os.path.join(output_dir, "TOKENIZER.txt"), "w", encoding="utf-8") as f:
+                f.write(f"{tokenizer_name}\n{exc}\n")
+
+
+def export_stage(cfg, stage: str) -> None:
+    latest, best, _ = stage_paths(cfg, stage)
+    out_root = getattr(cfg, "export_dir", "exports")
+    seen_paths: set[str] = set()
+    for kind, path in (("latest", latest), ("best", best)):
+        if not os.path.exists(path):
+            print(f"[export] {stage} {kind} checkpoint not found: {path}")
+            continue
+        real = os.path.realpath(path)
+        if real in seen_paths:
+            continue
+        seen_paths.add(real)
+        out_dir = os.path.join(out_root, stage, kind)
+        export_checkpoint(path, out_dir)
+        print(f"[export] {stage}/{kind} -> {out_dir}")
+
+
+def export_latest_completed_stage(cfg=None) -> str | None:
+    if cfg is None:
+        cfg = Config()
+    for stage in ("grpo", "sft", "pretrain"):
+        if stage_complete(cfg, stage):
+            export_stage(cfg, stage)
+            return stage
+    print("[export] no completed stage checkpoint found")
+    return None
+
+
+if __name__ == "__main__":
+    export_latest_completed_stage()

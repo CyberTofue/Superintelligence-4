@@ -1,0 +1,113 @@
+from dataclasses import dataclass
+
+
+@dataclass
+class Config:
+
+    vocab_size: int = 32064
+    d_model: int = 1536
+    n_layers: int = 32
+    n_heads: int = 12
+    n_kv_heads: int = 4
+    d_ff: int = 4608
+    max_seq_len: int = 16384
+    rope_theta: float = 1_000_000.0
+    rope_local_theta: float = 10_000.0
+    sliding_window: int = 1024
+    global_attention_every: int = 4
+    logit_softcap: float = 30.0
+    tie_embeddings: bool = True
+    qk_norm: bool = True
+    sandwich_norm: bool = True
+    value_residual: bool = True
+    gated_attention: bool = True
+    mhc_streams: int = 4
+    mhc_sinkhorn_iters: int = 20
+    use_mtp: bool = True
+    mtp_depth: int = 2
+    mtp_loss_weight: float = 0.1
+    grad_checkpointing: bool = True
+
+    dropout: float = 0.0
+    weight_decay: float = 0.1
+    grad_clip: float = 1.0
+
+    micro_batch_size: int = 2
+    grad_accum_steps: int = 32
+    lr: float = 3e-4
+    min_lr: float = 3e-5
+    muon_lr: float = 3e-4
+    muon_momentum: float = 0.95
+    muon_ns_steps: int = 5
+    muon_weight_decay: float = 0.1
+    muon_cautious_wd: bool = True
+    muon_polar_express: bool = True
+    warmup_steps: int = 2000
+    cooldown_fraction: float = 0.1
+    phase1_fraction: float = 0.7
+    total_tokens: int = 500_000_000_000
+
+    log_interval: int = 10
+    eval_interval: int = 500
+    eval_steps: int = 4
+    sample_interval: int = 500
+    sample_tokens: int = 64
+    sample_prompt: str = "The"
+
+    save_interval: int = 500
+    compile_model: bool = True
+    prefetch_batches: int = 8
+    reset_optimizer_at_phase: bool = False
+    data_dir: str = "data"
+    ckpt_dir: str = "checkpoints"
+    export_dir: str = "exports"
+    pretrain_output: str = "checkpoints/pretrain/latest.pt"
+    resume_path: str | None = None
+
+    sft_steps: int = 1200
+    sft_lr: float = 4e-5
+    sft_min_lr: float = 4e-6
+    sft_warmup_steps: int = 80
+    sft_eval_interval: int = 50
+    sft_eval_steps: int = 8
+    sft_save_interval: int = 50
+    sft_none_fraction: float = 0.15
+    sft_low_max_tokens: int = 384
+    sft_medium_max_tokens: int = 1536
+    sft_high_max_tokens: int = 6144
+    sft_gsm8k_weight: float = 0.20
+    sft_math_weight: float = 0.20
+    sft_openmath_weight: float = 0.25
+    sft_opencode_weight: float = 0.15
+    sft_science_weight: float = 0.10
+    sft_arc_weight: float = 0.10
+    sft_output: str = "checkpoints/sft/latest.pt"
+
+    grpo_steps: int = 500
+    grpo_prompts_per_step: int = 4
+    grpo_group_size: int = 8
+    grpo_lr: float = 4e-6
+    grpo_min_lr: float = 4e-7
+    grpo_warmup_steps: int = 40
+    grpo_kl_coef: float = 0.01
+    grpo_clip_eps: float = 0.2
+    grpo_clip_eps_high: float = 0.28
+    grpo_use_gspo: bool = True
+    grpo_format_reward: float = 0.1
+    grpo_budget_penalty: float = 0.25
+    grpo_low_budget: int = 512
+    grpo_medium_budget: int = 1536
+    grpo_high_budget: int = 4096
+    grpo_max_new_tokens: int = 2048
+    grpo_temperature: float = 0.8
+    grpo_max_resample_factor: int = 4
+    grpo_eval_interval: int = 25
+    grpo_eval_samples: int = 32
+    grpo_gsm8k_weight: float = 0.30
+    grpo_math_weight: float = 0.30
+    grpo_openmath_weight: float = 0.20
+    grpo_arc_weight: float = 0.20
+    grpo_save_interval: int = 25
+    grpo_output: str = "checkpoints/grpo/latest.pt"
+
+    seed: int = 1337

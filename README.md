@@ -1,0 +1,93 @@
+# Superintelligence 4
+
+A 1.02B reasoning language model with a state-of-the-art architecture, built from scratch in PyTorch.
+
+Superintelligence 4 is the fourth model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
+
+## Architecture
+
+- 1.02B parameter deep-and-thin dense decoder-only transformer (32 layers, d_model 1536, 12Q/4KV 3:1 GQA with head_dim 128, 16384 context)
+- Manifold-Constrained Hyper-Connections (mHC) expanding the residual highway to 4 parallel streams projected onto the Birkhoff polytope via Sinkhorn-Knopp for stable multi-stream reasoning
+- Sandwich RMSNorm (pre- and post-sublayer), SwiGLU (d_ff 4608), and tied embeddings
+- Dual-base shared RoPE (theta 10k local / 1M global)
+- Grouped-query attention with QK normalization, Value Residual connections, and head-specific Gated Attention
+- Hybrid sliding-window (1024) and global attention (every 4th layer, including final layer) with fused intra-document FlexAttention masking
+- Depth-2 Multi-Token Prediction (MTP) auxiliary lookahead heads (`t+2` and `t+3`) during pretraining, cleanly dropped at inference for zero latency overhead
+- Activation checkpointing (`use_reentrant=False`) for memory-efficient 16K context training
+- Native KV-cache support for fast generation and RL rollouts
+- Final logit soft-capping (30.0)
+- Polar Express Muon with Cautious Weight Decay + fused AdamW and a WSD schedule
+- Native single-GPU and multi-GPU DDP (`torchrun`) pretraining support
+
+## Training Pipeline
+
+1. **Pretraining**: 500B tokens (`1,048,576` tokens/step) across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with depth-2 MTP lookahead, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
+2. **Supervised Fine-Tuning**: 6-source all-domain effort-bucketed CoT distillation (GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, AI2 ARC) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`, up to 6144 reasoning tokens) with prompt loss masking and held-out validation checkpointing.
+3. **Reasoning RL**: budget-aware GSPO (Group Sequence Policy Optimization) + Dr. GRPO + DAPO (length-normalized sequence importance ratios, unbiased zero-mean advantages, asymmetric Clip-Higher, dynamic sampling, batched KV-cached rollouts, accuracy + format + effort-budget rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
+
+## Reasoning Effort Levels
+
+Control reasoning depth at inference time via the system prompt:
+
+- `Reasoning effort: none` (direct final answer with empty `<think></think>`)
+- `Reasoning effort: low` (concise reasoning)
+- `Reasoning effort: medium` (balanced step-by-step reasoning)
+- `Reasoning effort: high` (extended multi-step reasoning)
+
+## Project Structure
+
+| File | Purpose |
+|---|---|
+| `main.py` | Entry point and automatic stage orchestration |
+| `config.py` | Model, optimizer, and training configuration |
+| `tokenizer.py` | Phi-3 tokenizer loader with local `data/` caching |
+| `data.py` | Streaming data mixture, local caching, and validation loader |
+| `model.py` | Transformer architecture with mHC, Gated Attention, and depth-2 MTP |
+| `train.py` | Pretraining, Polar Express + CWD Muon, DDP, evaluation, and sampling |
+| `sft.py` | All-domain effort-bucketed CoT distillation (math, code, science) |
+| `grpo.py` | Budget-aware GSPO + Dr. GRPO + DAPO reasoning post-training |
+| `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
+| `export.py` | Hugging Face export |
+
+## Quickstart
+
+Clone the repository:
+
+```bash
+git clone https://github.com/CyberTofue/Superintelligence-4.git
+cd Superintelligence-4
+```
+
+Install dependencies (use a CUDA-enabled PyTorch build for GPU training):
+
+```bash
+python -m pip install torch datasets transformers safetensors
+```
+
+Optional: set `HF_TOKEN` for higher Hugging Face Hub rate limits and faster dataset downloads.
+
+Run on a single GPU:
+
+```bash
+python main.py
+```
+
+Run multi-GPU pretraining with DDP:
+
+```bash
+torchrun --nproc_per_node=8 main.py
+```
+
+All downloaded datasets, stream caches, manifests, and tokenizer files are stored under `data/` and reused across runs.
+
+## Export
+
+```bash
+python export.py
+```
+
+Exports the latest completed checkpoint in Hugging Face format (automatically stripping training-only MTP weights), ready for inference and `trust_remote_code` loading.
+
+## Configuration
+
+All tuning parameters live in `config.py`. Paths are relative for portability across machines.
