@@ -252,16 +252,52 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         "tokenizer_name_or_path": tokenizer_name,
         "checkpoint_format": ckpt_format,
     }
-    with open(os.path.join(output_dir, "config.json"), "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
+    bos_id = 1 if tokenizer_name == TOKENIZER_NAME else None
+    eos_id = 32000 if tokenizer_name == TOKENIZER_NAME else None
+    pad_id = 32000 if tokenizer_name == TOKENIZER_NAME else None
+    stop_ids = [32007, 32000] if tokenizer_name == TOKENIZER_NAME else []
     if save_tokenizer:
         try:
             from tokenizer import load_tokenizer
-            load_tokenizer(tokenizer_name, data_dir=merged["data_dir"]).save_pretrained(output_dir)
+            tok = load_tokenizer(tokenizer_name, data_dir=merged["data_dir"])
+            tok.save_pretrained(output_dir)
+            if tok.bos_token_id is not None:
+                bos_id = int(tok.bos_token_id)
+            if tok.eos_token_id is not None:
+                eos_id = int(tok.eos_token_id)
+            if tok.pad_token_id is not None:
+                pad_id = int(tok.pad_token_id)
+            elif eos_id is not None:
+                pad_id = eos_id
+            resolved_stops = []
+            for cand in (tok.convert_tokens_to_ids("<|end|>"), tok.eos_token_id):
+                if isinstance(cand, int) and cand >= 0 and cand != tok.unk_token_id and cand not in resolved_stops:
+                    resolved_stops.append(cand)
+            if resolved_stops:
+                stop_ids = resolved_stops
         except Exception as exc:
             print(f"[export] warning: tokenizer save failed: {exc}")
             with open(os.path.join(output_dir, "TOKENIZER.txt"), "w", encoding="utf-8") as f:
                 f.write(f"{tokenizer_name}\n{exc}\n")
+    if bos_id is not None:
+        config["bos_token_id"] = bos_id
+    if eos_id is not None:
+        config["eos_token_id"] = eos_id
+    if pad_id is not None:
+        config["pad_token_id"] = pad_id
+    with open(os.path.join(output_dir, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+    gen_config = {"do_sample": True}
+    if bos_id is not None:
+        gen_config["bos_token_id"] = bos_id
+    if stop_ids:
+        gen_config["eos_token_id"] = stop_ids if len(stop_ids) > 1 else stop_ids[0]
+    elif eos_id is not None:
+        gen_config["eos_token_id"] = eos_id
+    if pad_id is not None:
+        gen_config["pad_token_id"] = pad_id
+    with open(os.path.join(output_dir, "generation_config.json"), "w", encoding="utf-8") as f:
+        json.dump(gen_config, f, indent=2)
 
 
 def export_stage(cfg, stage: str) -> None:

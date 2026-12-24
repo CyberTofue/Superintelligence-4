@@ -50,18 +50,32 @@ _SFT_CHAT_NEMOTRON_SOURCE = Source(
     "chat",
     ("input", "output"),
 )
-_SFT_SMOLTALK_MAGPIE_SOURCE = Source(
-    "smoltalk_magpie_sft",
-    "HuggingFaceTB/smoltalk",
-    "smol-magpie-ultra",
-    "train",
+_SFT_SMOLTALK2_MAGPIE_SOURCE = Source(
+    "smoltalk2_magpie_sft",
+    "HuggingFaceTB/smoltalk2",
+    "SFT",
+    "smoltalk_smollm3_smol_magpie_ultra_no_think",
     ("messages",),
 )
-_SFT_SMOLTALK_EVERYDAY_SOURCE = Source(
-    "smoltalk_everyday_sft",
-    "HuggingFaceTB/smoltalk",
-    "everyday-conversations",
-    "train",
+_SFT_SMOLTALK2_EVERYDAY_SOURCE = Source(
+    "smoltalk2_everyday_sft",
+    "HuggingFaceTB/smoltalk2",
+    "SFT",
+    "smoltalk_smollm3_everyday_conversations_no_think",
+    ("messages",),
+)
+_SFT_SMOLTALK2_EVERYDAY_THINK_SOURCE = Source(
+    "smoltalk2_everyday_think_sft",
+    "HuggingFaceTB/smoltalk2",
+    "SFT",
+    "smoltalk_everyday_convs_reasoning_Qwen3_32B_think",
+    ("messages",),
+)
+_SFT_SMOLTALK2_MT_IF_THINK_SOURCE = Source(
+    "smoltalk2_mt_if_think_sft",
+    "HuggingFaceTB/smoltalk2",
+    "SFT",
+    "multi_turn_reasoning_if_think",
     ("messages",),
 )
 
@@ -337,9 +351,11 @@ def _smoltalk_sft_stream(source: Source, cfg: Config, seed_offset: int = 0):
 
 def _chat_sft_stream(cfg: Config, seed_offset: int = 0):
     subsources = [
-        ("nemotron_chat", 0.45, lambda: _nemotron_chat_sft_stream(cfg, seed_offset)),
-        ("smoltalk_magpie", 0.35, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK_MAGPIE_SOURCE, cfg, seed_offset + 31)),
-        ("smoltalk_everyday", 0.20, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK_EVERYDAY_SOURCE, cfg, seed_offset + 67)),
+        ("nemotron_chat", 0.30, lambda: _nemotron_chat_sft_stream(cfg, seed_offset)),
+        ("smoltalk2_magpie", 0.25, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MAGPIE_SOURCE, cfg, seed_offset + 31)),
+        ("smoltalk2_everyday", 0.15, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_EVERYDAY_SOURCE, cfg, seed_offset + 67)),
+        ("smoltalk2_everyday_think", 0.15, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_EVERYDAY_THINK_SOURCE, cfg, seed_offset + 101)),
+        ("smoltalk2_mt_if_think", 0.15, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MT_IF_THINK_SOURCE, cfg, seed_offset + 149)),
     ]
     rng = random.Random(cfg.seed + seed_offset + 409)
     iters: list = [None] * len(subsources)
@@ -407,6 +423,21 @@ def format_sft_example(question: str, answer: str, tok, max_seq_len: int, effort
     return full_ids, labels
 
 
+def _classify_messages_effort(messages: list[dict[str, str]], tok, cfg: Config) -> str | None:
+    max_r_len = 0
+    for msg in messages:
+        if msg["role"] != "assistant":
+            continue
+        reasoning, _ = _split_think_and_answer(msg["content"])
+        if reasoning:
+            r_len = len(tok(reasoning, add_special_tokens=False).input_ids)
+            if r_len > max_r_len:
+                max_r_len = r_len
+    if max_r_len == 0:
+        return "none"
+    return _classify_effort(max_r_len, cfg)
+
+
 def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, effort: str = "none") -> tuple[list[int], list[int]]:
     sys_content = effort_system_prompt(effort)
     start_idx = 0
@@ -465,9 +496,11 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
             trimmed = list(question)
             ids, labels = [], []
             while trimmed:
-                ids, labels = format_sft_messages(trimmed, tok, cfg.max_seq_len, effort="none")
-                if len(ids) < cfg.max_seq_len:
-                    break
+                effort = _classify_messages_effort(trimmed, tok, cfg)
+                if effort is not None:
+                    ids, labels = format_sft_messages(trimmed, tok, cfg.max_seq_len, effort=effort)
+                    if len(ids) < cfg.max_seq_len:
+                        break
                 trimmed.pop()
                 while trimmed and trimmed[-1]["role"] != "assistant":
                     trimmed.pop()

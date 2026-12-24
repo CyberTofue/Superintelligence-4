@@ -244,7 +244,11 @@ def _sample_group(model: Model, tok, prompt_ids: list[int], group_size: int, max
         return [[] for _ in range(G)]
     max_new = max(1, min(max_new_tokens, model.cfg.max_seq_len - len(prompt_ids)))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    eos = tok.eos_token_id
+    stop_ids = {
+        int(cand)
+        for cand in (tok.eos_token_id, tok.convert_tokens_to_ids("<|end|>"))
+        if isinstance(cand, int) and cand >= 0 and cand != tok.unk_token_id
+    }
     x = torch.tensor([prompt_ids], dtype=torch.long, device=device).expand(G, -1).contiguous()
     completions: list[list[int]] = [[] for _ in range(G)]
     finished = [False] * G
@@ -264,7 +268,7 @@ def _sample_group(model: Model, tok, prompt_ids: list[int], group_size: int, max
         for i, token in enumerate(tokens):
             if not finished[i]:
                 completions[i].append(int(token))
-                if eos is not None and token == eos:
+                if token in stop_ids:
                     finished[i] = True
             if not finished[i]:
                 all_done = False
