@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/logo.svg?v=3" alt="Superintelligence" width="84" />
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo.svg?v=3" />
+    <img src="assets/logo.svg?v=3" alt="Superintelligence" width="84" />
+  </picture>
 </p>
 
 <h1 align="center">Superintelligence 4</h1>
