@@ -43,6 +43,27 @@ _SFT_SCIENCE_SOURCE = Source(
     "science",
     ("input", "output"),
 )
+_SFT_CHAT_NEMOTRON_SOURCE = Source(
+    "nemotron_chat_sft",
+    "nvidia/Llama-Nemotron-Post-Training-Dataset",
+    "SFT",
+    "chat",
+    ("input", "output"),
+)
+_SFT_SMOLTALK_MAGPIE_SOURCE = Source(
+    "smoltalk_magpie_sft",
+    "HuggingFaceTB/smoltalk",
+    "smol-magpie-ultra",
+    "train",
+    ("messages",),
+)
+_SFT_SMOLTALK_EVERYDAY_SOURCE = Source(
+    "smoltalk_everyday_sft",
+    "HuggingFaceTB/smoltalk",
+    "everyday-conversations",
+    "train",
+    ("messages",),
+)
 
 
 def effort_system_prompt(effort: str) -> str:
@@ -246,14 +267,106 @@ def _arc_sft_stream(cfg: Config, seed_offset: int = 0):
         epoch += 1
 
 
+def _normalize_chat_messages(raw_messages) -> list[dict[str, str]] | None:
+    if not isinstance(raw_messages, list):
+        return None
+    cleaned: list[dict[str, str]] = []
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        content = _as_text(item.get("content"))
+        if role not in ("system", "user", "assistant") or not content:
+            continue
+        if role == "system" and cleaned:
+            continue
+        if cleaned and cleaned[-1]["role"] == role:
+            continue
+        cleaned.append({"role": role, "content": content})
+    while cleaned and cleaned[-1]["role"] != "assistant":
+        cleaned.pop()
+    has_user = any(m["role"] == "user" for m in cleaned)
+    has_assistant = any(m["role"] == "assistant" for m in cleaned)
+    if not (has_user and has_assistant):
+        return None
+    return cleaned
+
+
+def _nemotron_chat_sft_stream(cfg: Config, seed_offset: int = 0):
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(_SFT_CHAT_NEMOTRON_SOURCE, seed=cfg.seed + seed_offset + epoch, buffer_size=256, data_dir=cfg.data_dir):
+            raw_in = ex.get("input")
+            output = _as_text(ex.get("output"))
+            if not output:
+                continue
+            if isinstance(raw_in, list) and len(raw_in) > 1:
+                msgs = _normalize_chat_messages(list(raw_in) + [{"role": "assistant", "content": output}])
+                if msgs is not None:
+                    yielded = True
+                    yield msgs, "", ""
+                continue
+            prompt = _as_text(raw_in)
+            if not prompt:
+                continue
+            reasoning, answer = _split_think_and_answer(output)
+            if not answer:
+                continue
+            yielded = True
+            yield prompt, reasoning, answer
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _smoltalk_sft_stream(source: Source, cfg: Config, seed_offset: int = 0):
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(source, seed=cfg.seed + seed_offset + epoch, buffer_size=256, data_dir=cfg.data_dir):
+            msgs = _normalize_chat_messages(ex.get("messages"))
+            if msgs is None:
+                continue
+            yielded = True
+            yield msgs, "", ""
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _chat_sft_stream(cfg: Config, seed_offset: int = 0):
+    subsources = [
+        ("nemotron_chat", 0.45, lambda: _nemotron_chat_sft_stream(cfg, seed_offset)),
+        ("smoltalk_magpie", 0.35, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK_MAGPIE_SOURCE, cfg, seed_offset + 31)),
+        ("smoltalk_everyday", 0.20, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK_EVERYDAY_SOURCE, cfg, seed_offset + 67)),
+    ]
+    rng = random.Random(cfg.seed + seed_offset + 409)
+    iters: list = [None] * len(subsources)
+    alive = list(range(len(subsources)))
+    while alive:
+        weights = [subsources[i][1] for i in alive]
+        idx = rng.choices(alive, weights=weights, k=1)[0]
+        try:
+            if iters[idx] is None:
+                iters[idx] = iter(subsources[idx][2]())
+            yield next(iters[idx])
+        except StopIteration:
+            alive.remove(idx)
+        except Exception as exc:
+            print(f"[sft] chat subsource dropped: {subsources[idx][0]} ({type(exc).__name__}: {exc})")
+            alive.remove(idx)
+
+
 def _sft_example_stream(cfg: Config, seed_offset: int = 0):
     sources = [
-        ("gsm8k", getattr(cfg, "sft_gsm8k_weight", 0.22), lambda: _gsm8k_sft_stream(cfg, seed_offset)),
-        ("math", getattr(cfg, "sft_math_weight", 0.20), lambda: _math_sft_stream(cfg, seed_offset)),
-        ("openmath", getattr(cfg, "sft_openmath_weight", 0.23), lambda: _openmath_sft_stream(cfg, seed_offset)),
-        ("opencode", getattr(cfg, "sft_opencode_weight", 0.15), lambda: _opencode_sft_stream(cfg, seed_offset)),
-        ("science", getattr(cfg, "sft_science_weight", 0.10), lambda: _science_sft_stream(cfg, seed_offset)),
-        ("arc", getattr(cfg, "sft_arc_weight", 0.10), lambda: _arc_sft_stream(cfg, seed_offset)),
+        ("gsm8k", getattr(cfg, "sft_gsm8k_weight", 0.16), lambda: _gsm8k_sft_stream(cfg, seed_offset)),
+        ("math", getattr(cfg, "sft_math_weight", 0.16), lambda: _math_sft_stream(cfg, seed_offset)),
+        ("openmath", getattr(cfg, "sft_openmath_weight", 0.20), lambda: _openmath_sft_stream(cfg, seed_offset)),
+        ("opencode", getattr(cfg, "sft_opencode_weight", 0.13), lambda: _opencode_sft_stream(cfg, seed_offset)),
+        ("science", getattr(cfg, "sft_science_weight", 0.08), lambda: _science_sft_stream(cfg, seed_offset)),
+        ("arc", getattr(cfg, "sft_arc_weight", 0.09), lambda: _arc_sft_stream(cfg, seed_offset)),
+        ("chat", getattr(cfg, "sft_chat_weight", 0.18), lambda: _chat_sft_stream(cfg, seed_offset)),
     ]
     sources = [s for s in sources if s[1] > 0]
     rng = random.Random(cfg.seed + seed_offset)
@@ -294,6 +407,42 @@ def format_sft_example(question: str, answer: str, tok, max_seq_len: int, effort
     return full_ids, labels
 
 
+def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, effort: str = "none") -> tuple[list[int], list[int]]:
+    sys_content = effort_system_prompt(effort)
+    start_idx = 0
+    if messages and messages[0]["role"] == "system":
+        extra_sys = messages[0]["content"].strip()
+        if extra_sys:
+            sys_content = f"{sys_content}\n\n{extra_sys}"
+        start_idx = 1
+    conv: list[dict[str, str]] = [{"role": "system", "content": sys_content}]
+    for msg in messages[start_idx:]:
+        role = msg["role"]
+        content = msg["content"].strip()
+        if role == "assistant":
+            reasoning, answer = _split_think_and_answer(content)
+            content = _build_effort_reply(reasoning, answer, effort if reasoning else "none")
+        conv.append({"role": role, "content": content})
+    full_text = tok.apply_chat_template(conv, tokenize=False, add_generation_prompt=False)
+    full_ids = tok(full_text, add_special_tokens=False).input_ids
+    labels = [-100] * len(full_ids)
+    eos_str = tok.eos_token or ""
+    for i, msg in enumerate(conv):
+        if msg["role"] != "assistant":
+            continue
+        start_text = tok.apply_chat_template(conv[:i], tokenize=False, add_generation_prompt=True)
+        end_text = tok.apply_chat_template(conv[: i + 1], tokenize=False, add_generation_prompt=False)
+        if i < len(conv) - 1 and eos_str and end_text.endswith(eos_str):
+            end_text = end_text[: -len(eos_str)]
+        start_ids = tok(start_text, add_special_tokens=False).input_ids
+        end_ids = tok(end_text, add_special_tokens=False).input_ids
+        if len(start_ids) < len(end_ids) <= len(full_ids) and full_ids[: len(start_ids)] == start_ids and full_ids[: len(end_ids)] == end_ids:
+            labels[len(start_ids) : len(end_ids)] = full_ids[len(start_ids) : len(end_ids)]
+    full_ids = full_ids[:max_seq_len]
+    labels = labels[: len(full_ids)]
+    return full_ids, labels
+
+
 def _pack_sft_batch(buf_ids: list[list[int]], buf_labels: list[list[int]], pad_id: int) -> tuple[torch.Tensor, torch.Tensor]:
     max_len = max(len(seq) for seq in buf_ids)
     xb = torch.full((len(buf_ids), max_len), pad_id, dtype=torch.long)
@@ -312,17 +461,30 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
     none_prob = float(getattr(cfg, "sft_none_fraction", 0.15))
     buf_ids, buf_labels = [], []
     for question, reasoning, final_body in _sft_example_stream(cfg, seed_offset=seed_offset):
-        if not reasoning or rng.random() < none_prob:
-            effort = "none"
-        else:
-            r_len = len(tok(reasoning, add_special_tokens=False).input_ids)
-            effort = _classify_effort(r_len, cfg)
-            if effort is None:
+        if isinstance(question, list):
+            trimmed = list(question)
+            ids, labels = [], []
+            while trimmed:
+                ids, labels = format_sft_messages(trimmed, tok, cfg.max_seq_len, effort="none")
+                if len(ids) < cfg.max_seq_len:
+                    break
+                trimmed.pop()
+                while trimmed and trimmed[-1]["role"] != "assistant":
+                    trimmed.pop()
+            if not trimmed or len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
                 continue
-        reply = _build_effort_reply(reasoning, final_body, effort)
-        ids, labels = format_sft_example(question, reply, tok, cfg.max_seq_len, effort=effort)
-        if len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
-            continue
+        else:
+            if not reasoning or rng.random() < none_prob:
+                effort = "none"
+            else:
+                r_len = len(tok(reasoning, add_special_tokens=False).input_ids)
+                effort = _classify_effort(r_len, cfg)
+                if effort is None:
+                    continue
+            reply = _build_effort_reply(reasoning, final_body, effort)
+            ids, labels = format_sft_example(question, reply, tok, cfg.max_seq_len, effort=effort)
+            if len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
+                continue
         buf_ids.append(ids)
         buf_labels.append(labels)
         if len(buf_ids) == cfg.micro_batch_size:

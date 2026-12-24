@@ -42,7 +42,7 @@
 ## Training Pipeline
 
 1. **Pretraining**: 500B tokens (`1,048,576` tokens/step) across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with depth-2 MTP lookahead, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
-2. **Supervised Fine-Tuning**: 6-source all-domain effort-bucketed CoT distillation (GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, AI2 ARC) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`, up to 6144 reasoning tokens) with prompt loss masking and held-out validation checkpointing.
+2. **Supervised Fine-Tuning**: 7-source all-domain effort-bucketed CoT and chat distillation (GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, AI2 ARC, plus Llama-Nemotron Chat and multi-turn SmolTalk) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`, up to 6144 reasoning tokens) with per-turn assistant loss masking and held-out validation checkpointing.
 3. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, unbiased zero-mean advantages, dynamic sampling, batched KV-cached rollouts, accuracy + format + effort-budget rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
 
 ## Reasoning Effort Levels
@@ -64,7 +64,7 @@ Control reasoning depth at inference time via the system prompt:
 | `data.py` | Streaming data mixture, local caching, and validation loader |
 | `model.py` | Transformer architecture with mHC, Gated Attention, and depth-2 MTP |
 | `train.py` | Pretraining, NorMuon Polar Switch + CWD, `1-sqrt` WSD, DDP, evaluation, and sampling |
-| `sft.py` | All-domain effort-bucketed CoT distillation (math, code, science) |
+| `sft.py` | 7-source effort-bucketed math/code/science CoT and multi-turn chat SFT |
 | `grpo.py` | Budget-aware SAPO + Dr. GRPO + DAPO reasoning post-training |
 | `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
 | `export.py` | Hugging Face export |
