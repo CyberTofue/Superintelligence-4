@@ -41,7 +41,7 @@ class Config:
     muon_ns_steps: int = 5
     muon_weight_decay: float = 0.1
     muon_cautious_wd: bool = True
-    muon_polar_express: bool = True
+    muon_ortho: str = "polar_switch"
     warmup_steps: int = 2000
     cooldown_fraction: float = 0.1
     phase1_fraction: float = 0.7

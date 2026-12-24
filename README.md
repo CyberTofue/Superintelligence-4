@@ -16,7 +16,7 @@ Superintelligence 4 is the fourth model in the Superintelligence ecosystem, with
 - Activation checkpointing (`use_reentrant=False`) for memory-efficient 16K context training
 - Native KV-cache support for fast generation and RL rollouts
 - Final logit soft-capping (30.0)
-- Polar Express Muon with Cautious Weight Decay + fused AdamW and a WSD schedule
+- Polar Switch (PS2-55) Muon with Cautious Weight Decay + fused AdamW and a WSD schedule
 - Native single-GPU and multi-GPU DDP (`torchrun`) pretraining support
 
 ## Training Pipeline
@@ -43,7 +43,7 @@ Control reasoning depth at inference time via the system prompt:
 | `tokenizer.py` | Phi-3 tokenizer loader with local `data/` caching |
 | `data.py` | Streaming data mixture, local caching, and validation loader |
 | `model.py` | Transformer architecture with mHC, Gated Attention, and depth-2 MTP |
-| `train.py` | Pretraining, Polar Express + CWD Muon, DDP, evaluation, and sampling |
+| `train.py` | Pretraining, Polar Switch + CWD Muon, DDP, evaluation, and sampling |
 | `sft.py` | All-domain effort-bucketed CoT distillation (math, code, science) |
 | `grpo.py` | Budget-aware GSPO + Dr. GRPO + DAPO reasoning post-training |
 | `checkpoints.py` | Checkpoint saving, loading, and stage tracking |

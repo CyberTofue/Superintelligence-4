@@ -15,6 +15,23 @@ from model import Model, build_flex_masks
 
 _ADAMW_HAS_FUSED = "fused" in inspect.signature(optim.AdamW).parameters
 
+_POLAR_SWITCH_PS2_55 = (
+    (
+        (1, 0, 0, 1.0, -1.039372688617118, 0.0011376825939118764),
+        (0, 1, 1, 164.07644513428048, 49.58061223879703, 0.000500089059050944),
+        (1, 0, 0, 1.0, 4.238519015111072, 2.9096036081096996),
+        (0, 1, 0, 1.0, -0.7099643179341211, -3.188845137257469),
+        (1, 0, 1, 1.0, 0.10116427259090495, 0.36987195573416237),
+    ),
+    (
+        (1, 0, 0, 3.6023274985419302, -6.053717133712312, 0.03621204508077079),
+        (0, 1, 1, 1.0, 2.8221769622596162, 1.4534435713646865),
+        (1, 0, 1, 1.0, 0.5287633553256361, -0.15855532053714858),
+        (0, 1, 0, 1.0, -0.3880284725332113, -0.745819141374713),
+        (1, 0, 1, 1.0, 2.072314176413394, 3.287628403409071),
+    ),
+)
+
 _POLAR_EXPRESS_COEFFS = (
     (8.28721201814563, -23.595886519098837, 17.300387312530933),
     (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
@@ -36,9 +53,27 @@ def _dist_info() -> tuple[int, int, int, bool]:
     return rank, world, local_rank, True
 
 
-def _orthogonalize(G: torch.Tensor, steps: int, polar_express: bool = True) -> torch.Tensor:
+def _orthogonalize(G: torch.Tensor, steps: int = 5, ortho: str = "polar_switch") -> torch.Tensor:
     X = G.float()
     norm = X.norm()
+    if ortho == "polar_switch":
+        X = (X / (norm + 1e-7)).to(torch.float16 if G.is_cuda else torch.float32)
+        transposed = X.size(0) > X.size(1)
+        if transposed:
+            X = X.transpose(0, 1)
+        work = [None, None]
+        for circuit in _POLAR_SWITCH_PS2_55:
+            work[0] = X @ X.transpose(0, 1)
+            for dst, src, add, alpha, beta, diag in circuit:
+                B = torch.addmm(work[add], work[src], work[src], beta=beta, alpha=alpha)
+                if diag != 0.0:
+                    B.diagonal().add_(diag)
+                work[dst] = B
+            X = work[circuit[-1][0]] @ X
+        if transposed:
+            X = X.transpose(0, 1)
+        return X.to(G.dtype)
+    polar_express = ortho == "polar_express"
     scale = (norm * 1.01 + 1e-7) if polar_express else (norm + 1e-7)
     X = (X / scale).to(torch.bfloat16 if G.is_cuda else torch.float32)
     transposed = X.size(0) > X.size(1)
@@ -62,7 +97,7 @@ def _orthogonalize(G: torch.Tensor, steps: int, polar_express: bool = True) -> t
 
 
 class Muon(optim.Optimizer):
-    def __init__(self, params, lr: float = 4e-4, momentum: float = 0.95, weight_decay: float = 0.1, nesterov: bool = True, ns_steps: int = 5, cautious_wd: bool = True, polar_express: bool = True):
+    def __init__(self, params, lr: float = 4e-4, momentum: float = 0.95, weight_decay: float = 0.1, nesterov: bool = True, ns_steps: int = 5, cautious_wd: bool = True, ortho: str = "polar_switch"):
         defaults = dict(
             lr=lr,
             momentum=momentum,
@@ -70,7 +105,7 @@ class Muon(optim.Optimizer):
             nesterov=nesterov,
             ns_steps=ns_steps,
             cautious_wd=cautious_wd,
-            polar_express=polar_express,
+            ortho=ortho,
         )
         super().__init__(params, defaults)
         for group in self.param_groups:
@@ -89,7 +124,7 @@ class Muon(optim.Optimizer):
             momentum = group["momentum"]
             wd = group["weight_decay"]
             cautious_wd = group.get("cautious_wd", False)
-            polar_express = group.get("polar_express", True)
+            ortho = group.get("ortho", "polar_switch")
             for p in group["params"]:
                 if p.grad is None:
                     continue
@@ -100,7 +135,7 @@ class Muon(optim.Optimizer):
                 buf = state["momentum_buffer"]
                 buf.mul_(momentum).add_(g)
                 update = g.add(buf, alpha=momentum) if group["nesterov"] else buf
-                update = _orthogonalize(update, group["ns_steps"], polar_express=polar_express)
+                update = _orthogonalize(update, group["ns_steps"], ortho=ortho)
                 update = update * (0.2 * math.sqrt(max(p.size(0), p.size(1))))
                 if wd:
                     if cautious_wd:
@@ -174,7 +209,7 @@ def build_optimizers(model: Model, cfg: Config) -> tuple[Muon, optim.AdamW]:
         weight_decay=getattr(cfg, "muon_weight_decay", 0.1),
         ns_steps=getattr(cfg, "muon_ns_steps", 5),
         cautious_wd=bool(getattr(cfg, "muon_cautious_wd", True)),
-        polar_express=bool(getattr(cfg, "muon_polar_express", True)),
+        ortho=str(getattr(cfg, "muon_ortho", "polar_switch")),
     )
     adam_kwargs = {"fused": True} if (_ADAMW_HAS_FUSED and all_adam_cuda and (adam_decay or adam_nodecay)) else {}
     adam = optim.AdamW(
