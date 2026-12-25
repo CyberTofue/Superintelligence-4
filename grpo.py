@@ -117,23 +117,21 @@ def _score_completion(
     comp_len: int,
     target_budget: int,
     *,
-    format_reward: float = 0.1,
-    budget_penalty: float = 0.25,
-) -> float:
+    format_reward: float = 0.0,
+    budget_penalty: float = 0.15,
+) -> tuple[float, bool]:
     pred = extract_answer(text)
     has_fmt = _has_think_format(text)
-    if pred == answer:
-        base = 1.0
-    elif format_reward > 0.0 and has_fmt:
-        base = format_reward
-    elif format_reward > 0.0 and _extract_boxed(text) is not None:
-        base = format_reward * 0.5
-    else:
-        base = 0.0
-    if budget_penalty > 0.0 and target_budget > 0 and comp_len > target_budget:
-        overflow = min(1.0, (comp_len - target_budget) / max(1, target_budget))
-        base = max(0.0, base - budget_penalty * overflow)
-    return base
+    is_correct = pred == answer
+    if is_correct:
+        base = 1.0 if has_fmt else 0.85
+        if budget_penalty > 0.0 and target_budget > 0 and comp_len > target_budget:
+            overflow = min(1.0, (comp_len - target_budget) / max(1, target_budget))
+            base = max(0.7, base - budget_penalty * overflow)
+        return base, True
+    if format_reward > 0.0 and has_fmt:
+        return format_reward, False
+    return 0.0, False
 
 
 def _gsm8k_prompts(cfg: Config, seed_offset: int = 0):
@@ -305,8 +303,8 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
     gen_cap = min(max(target_budget + 64, cfg.grpo_max_new_tokens), cfg.max_seq_len - len(prompt_ids))
     max_new = max(1, gen_cap)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    format_reward = float(getattr(cfg, "grpo_format_reward", 0.1))
-    budget_penalty = float(getattr(cfg, "grpo_budget_penalty", 0.25))
+    format_reward = float(getattr(cfg, "grpo_format_reward", 0.0))
+    budget_penalty = float(getattr(cfg, "grpo_budget_penalty", 0.15))
     completions = _sample_group(model, tok, prompt_ids, cfg.grpo_group_size, max_new, cfg.grpo_temperature, device)
     rollouts = []
     for comp_ids in completions:
@@ -318,7 +316,7 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
         if old_logp.numel() == 0 or ref_logp.numel() == 0:
             continue
         decoded = tok.decode(comp_ids, skip_special_tokens=True)
-        reward = _score_completion(
+        reward, is_correct = _score_completion(
             decoded,
             answer,
             len(comp_ids),
@@ -326,7 +324,7 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
             format_reward=format_reward,
             budget_penalty=budget_penalty,
         )
-        rollouts.append((comp_ids, old_logp.detach(), ref_logp.detach(), reward))
+        rollouts.append((comp_ids, old_logp.detach(), ref_logp.detach(), reward, is_correct))
     if was_training:
         model.train()
     return rollouts
@@ -413,7 +411,7 @@ def evaluate_grpo(model: Model, cfg: Config, tok, device: torch.device) -> tuple
     benchmarks = _eval_split_examples(cfg)
     was_training = model.training
     model.eval()
-    eval_budget = _effort_budget(cfg, "medium")
+    eval_budget = max(_effort_budget(cfg, "medium"), int(getattr(cfg, "grpo_max_new_tokens", 512)))
     max_prompt = max(1, cfg.max_seq_len - min(eval_budget, cfg.max_seq_len - 1))
     scores: dict[str, float] = {}
     for name, items in benchmarks.items():
@@ -565,15 +563,16 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             rewards = torch.tensor([r[3] for r in rollouts], dtype=torch.float32)
             reward_sum += float(rewards.sum().item())
             reward_count += len(rollouts)
-            if float(rewards.std(unbiased=False).item()) == 0.0:
+            n_correct = sum(1 for r in rollouts if r[4])
+            if n_correct == 0 or n_correct == len(rollouts) or float(rewards.std(unbiased=False).item()) == 0.0:
                 continue
             advantages = (rewards - rewards.mean()).tolist()
             active_groups.append((prompt_ids, rollouts, advantages))
-        total_tokens = sum(int(old_logp.numel()) for _, rollouts, _ in active_groups for _, old_logp, _, _ in rollouts)
+        total_tokens = sum(int(old_logp.numel()) for _, rollouts, _ in active_groups for _, old_logp, _, _, _ in rollouts)
         total_seqs = sum(len(rollouts) for _, rollouts, _ in active_groups)
         if total_tokens > 0 and total_seqs > 0:
             for prompt_ids, rollouts, advantages in active_groups:
-                for (comp_ids, old_logp, ref_logp, _), adv in zip(rollouts, advantages):
+                for (comp_ids, old_logp, ref_logp, _, _), adv in zip(rollouts, advantages):
                     adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
                     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                         new_logp = _completion_logprobs(model, prompt_ids, comp_ids, device)
