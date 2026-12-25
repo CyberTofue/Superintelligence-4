@@ -90,20 +90,25 @@ class RotaryEmbedding(nn.Module):
     def __init__(self, head_dim: int, max_seq_len: int, theta: float = 1_000_000.0):
         super().__init__()
         self.head_dim = head_dim
-        self.theta = theta
-        inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self._build_cache(max_seq_len)
+        self.theta = float(theta)
+        self._needs_init = False
+        self._build_cache(max_seq_len, None)
 
-    def _build_cache(self, seq_len: int) -> None:
-        t = torch.arange(seq_len, device=self.inv_freq.device, dtype=self.inv_freq.dtype)
-        freqs = torch.outer(t, self.inv_freq)
+    def _build_cache(self, seq_len: int, device: torch.device | None = None) -> None:
+        target_dev = device if device is not None else (self.inv_freq.device if hasattr(self, "inv_freq") else None)
+        inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=target_dev) / self.head_dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        t = torch.arange(seq_len, device=inv_freq.device, dtype=inv_freq.dtype)
+        freqs = torch.outer(t, inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
         self.register_buffer("cos_cached", emb.cos()[None, None, :, :], persistent=False)
         self.register_buffer("sin_cached", emb.sin()[None, None, :, :], persistent=False)
         self.max_cached = seq_len
+        self._needs_init = inv_freq.device.type == "meta"
 
     def forward(self, seq_len: int, pos_offset: int = 0, pos_ids: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._needs_init and self.inv_freq.device.type != "meta":
+            self._build_cache(self.max_cached, self.inv_freq.device)
         if pos_ids is not None:
             end = int(pos_ids.max().item()) + 1 if pos_ids.numel() > 0 else 1
             if end > self.max_cached:
