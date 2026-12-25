@@ -9,7 +9,7 @@ from datasets import load_dataset
 from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from data import Source, _as_text, stream_source
-from model import Model
+from model import Model, _HAS_FLEX_ATTENTION, build_flex_masks
 from train import _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
 
 EFFORT_LEVELS = ("none", "low", "medium", "high")
@@ -474,13 +474,24 @@ def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, e
     return full_ids, labels
 
 
-def _pack_sft_batch(buf_ids: list[list[int]], buf_labels: list[list[int]], pad_id: int) -> tuple[torch.Tensor, torch.Tensor]:
-    max_len = max(len(seq) for seq in buf_ids)
+def _bucket_seq_len(raw_len: int, max_seq_len: int | None = None) -> int:
+    if max_seq_len is not None and max_seq_len <= 256:
+        return min(raw_len, max_seq_len)
+    size = 256
+    while size < raw_len and (max_seq_len is None or size < max_seq_len):
+        size *= 2
+    return min(size, max_seq_len) if max_seq_len is not None else size
+
+
+def _pack_sft_batch(buf_ids: list[list[int]], buf_labels: list[list[int]], pad_id: int, max_seq_len: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    raw_max = max(len(seq) for seq in buf_ids)
+    max_len = _bucket_seq_len(raw_max, max_seq_len)
     xb = torch.full((len(buf_ids), max_len), pad_id, dtype=torch.long)
     yb = torch.full((len(buf_ids), max_len), -100, dtype=torch.long)
     for i, (seq_ids, seq_labels) in enumerate(zip(buf_ids, buf_labels)):
-        xb[i, : len(seq_ids)] = torch.tensor(seq_ids, dtype=torch.long)
-        yb[i, : len(seq_labels)] = torch.tensor(seq_labels, dtype=torch.long)
+        n = min(len(seq_ids), max_len)
+        xb[i, :n] = torch.tensor(seq_ids[:n], dtype=torch.long)
+        yb[i, :n] = torch.tensor(seq_labels[:n], dtype=torch.long)
     return xb, yb
 
 
@@ -521,10 +532,10 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
         buf_ids.append(ids)
         buf_labels.append(labels)
         if len(buf_ids) == cfg.micro_batch_size:
-            yield _pack_sft_batch(buf_ids, buf_labels, pad_id)
+            yield _pack_sft_batch(buf_ids, buf_labels, pad_id, cfg.max_seq_len)
             buf_ids, buf_labels = [], []
     if buf_ids:
-        yield _pack_sft_batch(buf_ids, buf_labels, pad_id)
+        yield _pack_sft_batch(buf_ids, buf_labels, pad_id, cfg.max_seq_len)
 
 
 @torch.no_grad()
@@ -644,8 +655,65 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
         save_status(cfg, "sft", complete=True, step=start_step, metric_name=metric_name or "val_loss", latest_metric=latest_metric, best_metric=best_metric)
         return model
     loader = iter(_sft_batches(cfg, tok, seed_offset=start_step))
-    model.train()
+    use_compile = bool(getattr(cfg, "compile_model", True)) and device.type == "cuda"
+    use_flex = use_compile and _HAS_FLEX_ATTENTION
+    train_model = torch.compile(model) if use_compile else model
+    flex_cache: dict[int, tuple | None] = {}
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    train_model.train()
     start = time.time()
+
+    def _run_sft_micro(m, xb_in: torch.Tensor, yb_in: torch.Tensor, b_masks, accum_steps: int) -> tuple[float, int, int]:
+        chunk_size = xb_in.shape[0]
+        if b_masks is None and cfg.sliding_window > 0 and xb_in.shape[1] > cfg.sliding_window and chunk_size > 4:
+            chunk_size = 4
+        if chunk_size >= xb_in.shape[0]:
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                logits = m(xb_in, block_masks=b_masks) if b_masks is not None else m(xb_in)
+                shift_logits = logits[:, :-1, :]
+                shift_labels = yb_in[:, 1:]
+                raw_loss = F.cross_entropy(
+                    shift_logits.reshape(-1, shift_logits.size(-1)),
+                    shift_labels.reshape(-1),
+                    ignore_index=-100,
+                )
+                loss = raw_loss / accum_steps
+            loss.backward()
+            with torch.no_grad():
+                mask = shift_labels != -100
+                loss_val = raw_loss.item()
+                correct = int(((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum().item())
+                n_toks = int(mask.sum().item())
+            del logits, shift_logits, shift_labels, raw_loss, loss
+            return loss_val, correct, n_toks
+        total_valid = int((yb_in[:, 1:] != -100).sum().item())
+        if total_valid == 0:
+            return 0.0, 0, 0
+        sum_loss = 0.0
+        total_correct = 0
+        for c0 in range(0, xb_in.shape[0], chunk_size):
+            cx = xb_in[c0 : c0 + chunk_size]
+            cy = yb_in[c0 : c0 + chunk_size]
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                logits = m(cx)
+                shift_logits = logits[:, :-1, :]
+                shift_labels = cy[:, 1:]
+                chunk_sum = F.cross_entropy(
+                    shift_logits.reshape(-1, shift_logits.size(-1)),
+                    shift_labels.reshape(-1),
+                    ignore_index=-100,
+                    reduction="sum",
+                )
+                loss = chunk_sum / (total_valid * accum_steps)
+            loss.backward()
+            with torch.no_grad():
+                mask = shift_labels != -100
+                sum_loss += chunk_sum.item()
+                total_correct += int(((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum().item())
+            del logits, shift_logits, shift_labels, chunk_sum, loss
+        return sum_loss / total_valid, total_correct, total_valid
+
     for step in range(start_step + 1, total_steps + 1):
         mult = _lr_multiplier(step, total_steps, warmup_steps, min_ratio, 0.0)
         for group in optimizer.param_groups:
@@ -666,22 +734,36 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                     break
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                logits = model(xb)
-                shift_logits = logits[:, :-1, :].contiguous()
-                shift_labels = yb[:, 1:].contiguous()
-                raw_loss = F.cross_entropy(
-                    shift_logits.view(-1, shift_logits.size(-1)),
-                    shift_labels.view(-1),
-                    ignore_index=-100,
-                )
-                loss = raw_loss / cfg.grad_accum_steps
-            loss.backward()
-            with torch.no_grad():
-                mask = shift_labels != -100
-                step_loss += raw_loss.item()
-                step_correct += ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum().item()
-                step_tokens += int(mask.sum().item())
+            block_masks = None
+            if use_flex:
+                seq_len = int(xb.shape[1])
+                if seq_len not in flex_cache:
+                    try:
+                        flex_cache[seq_len] = build_flex_masks(xb, cfg)
+                    except Exception as exc:
+                        print(f"[sft] flex_attention disabled: {type(exc).__name__}: {exc}")
+                        use_flex = False
+                        flex_cache.clear()
+                if use_flex:
+                    block_masks = flex_cache.get(seq_len)
+            try:
+                m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, block_masks, cfg.grad_accum_steps)
+            except Exception as exc:
+                if use_compile:
+                    print(f"[sft] compiled step failed ({type(exc).__name__}: {exc}), falling back to eager")
+                    use_compile = False
+                    use_flex = False
+                    flex_cache.clear()
+                    train_model = model
+                    optimizer.zero_grad(set_to_none=True)
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, None, cfg.grad_accum_steps)
+                else:
+                    raise
+            step_loss += m_loss
+            step_correct += m_correct
+            step_tokens += m_tokens
             micro_done += 1
         if micro_done == 0:
             break
