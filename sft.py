@@ -1053,9 +1053,13 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
     none_prob = float(getattr(cfg, "sft_none_fraction", 0.10))
     sort_pool_size = max(cfg.micro_batch_size, cfg.micro_batch_size * 16)
     pool: list[tuple[list[int], list[int]]] = []
+    recent_math: list[tuple[str, str]] = []
     for question, reasoning, final_body in _sft_example_stream(cfg, seed_offset=seed_offset):
         if isinstance(question, list):
             trimmed = list(question)
+            if recent_math and trimmed and trimmed[0]["role"] == "user" and rng.random() < 0.20:
+                mq, ma = rng.choice(recent_math)
+                trimmed = [{"role": "user", "content": mq}, {"role": "assistant", "content": ma}] + trimmed
             ids, labels = [], []
             while trimmed:
                 effort = _classify_messages_effort(trimmed, tok, cfg)
@@ -1069,6 +1073,10 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
             if not trimmed or len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
                 continue
         else:
+            if len(question) < 280 and final_body:
+                recent_math.append((question, final_body))
+                if len(recent_math) > 64:
+                    recent_math.pop(0)
             if not reasoning or rng.random() < none_prob:
                 effort = "none"
             else:
