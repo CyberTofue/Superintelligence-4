@@ -584,13 +584,13 @@ def _procedural_chat_sft_stream(cfg: Config, seed_offset: int = 0):
         ("thanks", "You're welcome! Let me know if you need anything else."),
     ]
     identities = [
-        ("what is your name", "I'm Superintelligence 4, a 1.02B-parameter reasoning language model."),
-        ("What is your name?", "I am Superintelligence 4, a reasoning language model."),
-        ("who are you", "I'm Superintelligence 4, a 1.02B-parameter reasoning assistant built for math, science, code, and everyday chat."),
-        ("what model are you", "I'm Superintelligence 4 (1.02B parameters)."),
+        ("what is your name", "I'm Superintelligence 4."),
+        ("What is your name?", "My name is Superintelligence 4."),
+        ("who are you", "I'm Superintelligence 4, a 1.02B-parameter reasoning model."),
+        ("what model are you", "Superintelligence 4 (1.02B parameters)."),
     ]
     while True:
-        kind = rng.choices(["greet", "identity", "power_chain", "percent", "rate", "linear"], weights=[0.14, 0.14, 0.24, 0.18, 0.15, 0.15], k=1)[0]
+        kind = rng.choices(["greet", "identity", "power_chain", "percent", "rate", "linear"], weights=[0.06, 0.04, 0.30, 0.22, 0.19, 0.19], k=1)[0]
         if kind == "greet":
             q, a = rng.choice(greetings)
             yield [{"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
@@ -611,10 +611,14 @@ def _procedural_chat_sft_stream(cfg: Config, seed_offset: int = 0):
             add_v = rng.randint(2, 30)
             q2 = rng.choice([f"now add {add_v}", f"add {add_v} to that"])
             r2 = f"Starting from {val}, adding {add_v} gives {val} + {add_v} = {val + add_v}."
+            prefix = []
+            if rng.random() < 0.4:
+                iq, ia = rng.choice(identities)
+                prefix = [{"role": "user", "content": iq}, {"role": "assistant", "content": ia}]
             if rng.random() < 0.5:
-                yield [{"role": "user", "content": q1}, {"role": "assistant", "content": f"<think>\n{r1}\n</think>\n\n{val}"}], "", ""
+                yield prefix + [{"role": "user", "content": q1}, {"role": "assistant", "content": f"<think>\n{r1}\n</think>\n\n{val}"}], "", ""
             else:
-                yield [{"role": "user", "content": q1}, {"role": "assistant", "content": str(val)}, {"role": "user", "content": q2}, {"role": "assistant", "content": f"<think>\n{r2}\n</think>\n\n{val + add_v}"}], "", ""
+                yield prefix + [{"role": "user", "content": q1}, {"role": "assistant", "content": str(val)}, {"role": "user", "content": q2}, {"role": "assistant", "content": f"<think>\n{r2}\n</think>\n\n{val + add_v}"}], "", ""
         elif kind == "percent":
             pct = rng.choice([5, 10, 15, 20, 25, 30, 40, 50, 75])
             base = rng.choice([40, 60, 80, 100, 120, 160, 200, 240, 300, 400, 500])
@@ -647,8 +651,8 @@ def _chat_sft_stream(cfg: Config, seed_offset: int = 0):
         ("smoltalk2_everyday", 0.20, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_EVERYDAY_SOURCE, cfg, seed_offset + 67)),
         ("smoltalk2_systemchats", 0.10, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_SYSTEMCHATS_SOURCE, cfg, seed_offset + 101)),
         ("smoltalk2_openhermes", 0.12, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_OPENHERMES_SOURCE, cfg, seed_offset + 127)),
-        ("smoltalk2_mt_if_think", 0.10, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MT_IF_THINK_SOURCE, cfg, seed_offset + 149)),
-        ("procedural_chat_math", 0.10, lambda: _procedural_chat_sft_stream(cfg, seed_offset + 181)),
+        ("smoltalk2_mt_if_think", 0.16, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MT_IF_THINK_SOURCE, cfg, seed_offset + 149)),
+        ("procedural_chat_math", 0.04, lambda: _procedural_chat_sft_stream(cfg, seed_offset + 181)),
     ]
     rng = random.Random(cfg.seed + seed_offset + 409)
     iters: list = [None] * len(subsources)
@@ -1056,8 +1060,6 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
             while trimmed:
                 effort = _classify_messages_effort(trimmed, tok, cfg)
                 if effort is not None:
-                    if effort == "none":
-                        effort = rng.choices(["none", "low", "medium"], weights=[0.50, 0.25, 0.25], k=1)[0]
                     ids, labels = format_sft_messages(trimmed, tok, cfg.max_seq_len, effort=effort)
                     if len(ids) < cfg.max_seq_len:
                         break
