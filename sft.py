@@ -751,6 +751,8 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     best_metric = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
     latest_metric = status.get("latest_metric") if isinstance(status.get("latest_metric"), (int, float)) else None
     metric_name = status.get("metric_name")
+    best_bench = best_metric if metric_name == "bench_acc" else None
+    best_val_loss = best_metric if metric_name == "val_loss" else None
     if start_step >= total_steps:
         save_status(cfg, "sft", complete=True, step=start_step, metric_name=metric_name or "val_loss", latest_metric=latest_metric, best_metric=best_metric)
         return model
@@ -890,12 +892,14 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
             if math.isfinite(val_loss):
                 ppl = math.exp(min(val_loss, 20.0))
                 print(f"[sft eval step {step}] val_loss {val_loss:.4f} | ppl {ppl:.2f} | val_acc {val_acc:.4f}")
-                metric_name = "val_loss"
-                latest_metric = val_loss
                 step_metrics = {"val_loss": val_loss, "val_acc": val_acc, "train_loss": avg_loss}
-                if best_metric is None or val_loss < best_metric:
-                    best_metric = val_loss
-                    save_sft_checkpoint(best_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics=step_metrics)
+                if best_bench is None:
+                    metric_name = "val_loss"
+                    latest_metric = val_loss
+                    if best_val_loss is None or val_loss < best_val_loss:
+                        best_val_loss = val_loss
+                        best_metric = val_loss
+                        save_sft_checkpoint(best_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics=step_metrics)
         bench_interval = int(getattr(cfg, "sft_bench_interval", 0))
         if bench_interval > 0 and step >= bench_interval and (step % bench_interval == 0 or step == total_steps):
             try:
@@ -904,7 +908,14 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                 if math.isfinite(b_acc):
                     parts = [f"val_acc {b_acc:.4f}"] + [f"{k} {v:.4f}" for k, v in sorted(b_scores.items())]
                     print(f"[sft bench step {step}] " + " | ".join(parts))
+                    step_metrics["bench_acc"] = b_acc
                     step_metrics.update(b_scores)
+                    metric_name = "bench_acc"
+                    latest_metric = b_acc
+                    if best_bench is None or b_acc >= best_bench:
+                        best_bench = b_acc
+                        best_metric = b_acc
+                        save_sft_checkpoint(best_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics=step_metrics)
             except Exception as exc:
                 print(f"[sft bench step {step}] skipped: {type(exc).__name__}: {exc}")
         if save_interval > 0 and step % save_interval == 0 and step != total_steps:
