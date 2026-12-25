@@ -59,7 +59,7 @@ class ReasoningLMConfig(PretrainedConfig):
 
 class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
     config_class = ReasoningLMConfig
-    _tied_weights_keys = ["inner.lm_head.weight"]
+    _tied_weights_keys = {"inner.lm_head.weight": "inner.tok_emb.weight"}
     _supports_cache_class = False
 
     def __init__(self, config):
