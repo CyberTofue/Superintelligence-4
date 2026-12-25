@@ -242,10 +242,12 @@ def _sample_group(model: Model, tok, prompt_ids: list[int], group_size: int, max
         return [[] for _ in range(G)]
     max_new = max(1, min(max_new_tokens, model.cfg.max_seq_len - len(prompt_ids)))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    end_id = tok.convert_tokens_to_ids("<|end|>") if hasattr(tok, "convert_tokens_to_ids") else None
+    unk_id = getattr(tok, "unk_token_id", None)
     stop_ids = {
         int(cand)
-        for cand in (tok.eos_token_id, tok.convert_tokens_to_ids("<|end|>"))
-        if isinstance(cand, int) and cand >= 0 and cand != tok.unk_token_id
+        for cand in (tok.eos_token_id, end_id)
+        if isinstance(cand, int) and cand >= 0 and cand != unk_id
     }
     x = torch.tensor([prompt_ids], dtype=torch.long, device=device).expand(G, -1).contiguous()
     completions: list[list[int]] = [[] for _ in range(G)]
@@ -276,6 +278,128 @@ def _sample_group(model: Model, tok, prompt_ids: list[int], group_size: int, max
     return completions
 
 
+@torch.no_grad()
+def _sample_multi_prompts(
+    model: Model,
+    tok,
+    prompt_list: list[list[int]],
+    group_size: int,
+    max_new_tokens: int,
+    temperature: float,
+    device: torch.device,
+) -> list[list[list[int]]]:
+    G = max(1, group_size)
+    if not prompt_list:
+        return []
+    valid_indices = [i for i, p in enumerate(prompt_list) if p]
+    out: list[list[list[int]]] = [[[] for _ in range(G)] for _ in prompt_list]
+    if not valid_indices:
+        return out
+    valid_prompts = [prompt_list[i] for i in valid_indices]
+    P = len(valid_prompts)
+    L_max = max(len(p) for p in valid_prompts)
+    max_new = max(1, min(max_new_tokens, model.cfg.max_seq_len - L_max))
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    end_id = tok.convert_tokens_to_ids("<|end|>") if hasattr(tok, "convert_tokens_to_ids") else None
+    unk_id = getattr(tok, "unk_token_id", None)
+    stop_ids = {
+        int(cand)
+        for cand in (tok.eos_token_id, end_id)
+        if isinstance(cand, int) and cand >= 0 and cand != unk_id
+    }
+    first_logits_list = []
+    prefill_kvs = []
+    for p in valid_prompts:
+        xp = torch.tensor([p], dtype=torch.long, device=device)
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            logits_p, kv_p = model(xp, use_cache=True)
+        first_logits_list.append(logits_p[:, -1, :].float())
+        prefill_kvs.append(kv_p)
+    n_layers = len(prefill_kvs[0])
+    past_kv = []
+    for l_idx in range(n_layers):
+        ks = []
+        vs = []
+        for p, kv_p in zip(valid_prompts, prefill_kvs):
+            pad_left = L_max - len(p)
+            k_l, v_l = kv_p[l_idx]
+            if pad_left > 0:
+                k_l = F.pad(k_l, (0, 0, pad_left, 0))
+                v_l = F.pad(v_l, (0, 0, pad_left, 0))
+            ks.append(k_l)
+            vs.append(v_l)
+        k_cat = torch.cat(ks, dim=0)
+        v_cat = torch.cat(vs, dim=0)
+        if G > 1:
+            k_cat = k_cat.repeat_interleave(G, dim=0)
+            v_cat = v_cat.repeat_interleave(G, dim=0)
+        past_kv.append((k_cat, v_cat))
+    del prefill_kvs
+    B = P * G
+    kv_valid_p = torch.zeros((P, L_max), dtype=torch.bool, device=device)
+    for idx, p in enumerate(valid_prompts):
+        kv_valid_p[idx, L_max - len(p) :] = True
+    kv_valid = kv_valid_p.repeat_interleave(G, dim=0) if G > 1 else kv_valid_p
+    pos_ids = torch.tensor([len(p) for p in valid_prompts], dtype=torch.long, device=device)
+    if G > 1:
+        pos_ids = pos_ids.repeat_interleave(G)
+    logits0 = torch.cat(first_logits_list, dim=0)
+    if G > 1:
+        logits0 = logits0.repeat_interleave(G, dim=0)
+    if temperature <= 0.0:
+        next_ids = logits0.argmax(dim=-1, keepdim=True)
+    else:
+        probs0 = torch.softmax(logits0 / temperature, dim=-1)
+        next_ids = torch.multinomial(probs0, num_samples=1)
+    gen_buf = torch.empty((B, max_new), dtype=torch.long, device=device)
+    gen_buf[:, 0] = next_ids.squeeze(-1)
+    done_mask = torch.zeros(B, dtype=torch.bool, device=device)
+    for sid in stop_ids:
+        done_mask |= next_ids.squeeze(-1) == sid
+    steps_done = 1
+    ones_col = torch.ones((B, 1), dtype=torch.bool, device=device)
+    max_pos_idx = model.cfg.max_seq_len - 1
+    for step_idx in range(1, max_new):
+        if bool(done_mask.all().item()):
+            break
+        kv_valid = torch.cat((kv_valid, ones_col), dim=1)
+        step_pos = pos_ids.clamp(max=max_pos_idx)
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            logits, past_kv = model(
+                next_ids,
+                pos_ids=step_pos,
+                past_key_values=past_kv,
+                use_cache=True,
+                key_padding_mask=kv_valid,
+            )
+        pos_ids = (pos_ids + 1).clamp(max=max_pos_idx)
+        next_logits = logits[:, -1, :].float()
+        if temperature <= 0.0:
+            next_ids = next_logits.argmax(dim=-1, keepdim=True)
+        else:
+            probs = torch.softmax(next_logits / temperature, dim=-1)
+            next_ids = torch.multinomial(probs, num_samples=1)
+        gen_buf[:, step_idx] = next_ids.squeeze(-1)
+        for sid in stop_ids:
+            done_mask |= next_ids.squeeze(-1) == sid
+        steps_done = step_idx + 1
+    rows = gen_buf[:, :steps_done].tolist()
+    for p_idx, orig_idx in enumerate(valid_indices):
+        group_out = []
+        for g_idx in range(G):
+            seq = rows[p_idx * G + g_idx]
+            if stop_ids:
+                cut = len(seq)
+                for k_i, tok_val in enumerate(seq):
+                    if tok_val in stop_ids:
+                        cut = k_i + 1
+                        break
+                seq = seq[:cut]
+            group_out.append(seq)
+        out[orig_idx] = group_out
+    return out
+
+
 def _completion_logprobs(model: Model, prompt_ids: list[int], comp_ids: list[int], device: torch.device) -> torch.Tensor:
     seq = (prompt_ids + comp_ids)[: model.cfg.max_seq_len]
     prompt_len = min(len(prompt_ids), len(seq))
@@ -288,6 +412,43 @@ def _completion_logprobs(model: Model, prompt_ids: list[int], comp_ids: list[int
     log_probs = F.log_softmax(logits[start : start + comp_len], dim=-1)
     targets = torch.tensor(comp_ids[:comp_len], dtype=torch.long, device=device).unsqueeze(-1)
     return log_probs.gather(-1, targets).squeeze(-1)
+
+
+def _completion_logprobs_batch(model: Model, prompt_ids: list[int], comp_list: list[list[int]], device: torch.device) -> list[torch.Tensor]:
+    if not comp_list:
+        return []
+    max_seq = model.cfg.max_seq_len
+    prompt_len = min(len(prompt_ids), max_seq)
+    if prompt_len <= 0:
+        return [torch.empty(0, device=device) for _ in comp_list]
+    seqs = [(prompt_ids + c)[:max_seq] for c in comp_list]
+    comp_lens = [max(0, len(s) - prompt_len) for s in seqs]
+    max_len = max((len(s) for s in seqs), default=0)
+    if max_len <= prompt_len:
+        return [torch.empty(0, device=device) for _ in comp_list]
+    sw = int(getattr(model.cfg, "sliding_window", 0))
+    chunk_size = len(seqs)
+    if sw > 0 and max_len > sw and chunk_size > 2:
+        chunk_size = 2
+    results: list[torch.Tensor] = []
+    start = prompt_len - 1
+    for c0 in range(0, len(seqs), chunk_size):
+        sub_seqs = seqs[c0 : c0 + chunk_size]
+        sub_lens = comp_lens[c0 : c0 + chunk_size]
+        sub_comps = comp_list[c0 : c0 + chunk_size]
+        sub_max = max(len(s) for s in sub_seqs)
+        xb = torch.zeros((len(sub_seqs), sub_max), dtype=torch.long, device=device)
+        for i, s in enumerate(sub_seqs):
+            xb[i, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
+        logits = model(xb).float()
+        for i, clen in enumerate(sub_lens):
+            if clen <= 0:
+                results.append(torch.empty(0, device=device))
+                continue
+            lp = F.log_softmax(logits[i, start : start + clen], dim=-1)
+            targets = torch.tensor(sub_comps[i][:clen], dtype=torch.long, device=device).unsqueeze(-1)
+            results.append(lp.gather(-1, targets).squeeze(-1))
+    return results
 
 
 def _kl_k3(new_logp: torch.Tensor, ref_logp: torch.Tensor) -> torch.Tensor:
@@ -306,13 +467,16 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
     format_reward = float(getattr(cfg, "grpo_format_reward", 0.0))
     budget_penalty = float(getattr(cfg, "grpo_budget_penalty", 0.15))
     completions = _sample_group(model, tok, prompt_ids, cfg.grpo_group_size, max_new, cfg.grpo_temperature, device)
+    non_empty = [c for c in completions if c]
+    if not non_empty:
+        if was_training:
+            model.train()
+        return []
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        old_logps = _completion_logprobs_batch(model, prompt_ids, non_empty, device)
+        ref_logps = _completion_logprobs_batch(ref_model, prompt_ids, non_empty, device)
     rollouts = []
-    for comp_ids in completions:
-        if not comp_ids:
-            continue
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            old_logp = _completion_logprobs(model, prompt_ids, comp_ids, device)
-            ref_logp = _completion_logprobs(ref_model, prompt_ids, comp_ids, device)
+    for comp_ids, old_logp, ref_logp in zip(non_empty, old_logps, ref_logps):
         if old_logp.numel() == 0 or ref_logp.numel() == 0:
             continue
         decoded = tok.decode(comp_ids, skip_special_tokens=True)
@@ -328,6 +492,79 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
     if was_training:
         model.train()
     return rollouts
+
+
+@torch.no_grad()
+def _score_candidate_batch(
+    model: Model,
+    ref_model: Model,
+    tok,
+    candidates: list[tuple[list[int], str, str]],
+    needed: int,
+    cfg: Config,
+    device: torch.device,
+) -> tuple[list[tuple[list[int], list, list[float]]], float, int]:
+    was_training = model.training
+    model.eval()
+    prompt_list = [c[0] for c in candidates]
+    L_max = max((len(p) for p in prompt_list), default=1)
+    max_target = max(_effort_budget(cfg, c[2]) for c in candidates)
+    gen_cap = min(max(max_target + 64, cfg.grpo_max_new_tokens), cfg.max_seq_len - L_max)
+    max_new = max(1, gen_cap)
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    format_reward = float(getattr(cfg, "grpo_format_reward", 0.0))
+    budget_penalty = float(getattr(cfg, "grpo_budget_penalty", 0.15))
+    all_completions = _sample_multi_prompts(
+        model, tok, prompt_list, cfg.grpo_group_size, max_new, cfg.grpo_temperature, device
+    )
+    accepted = []
+    reward_sum = 0.0
+    reward_count = 0
+    for (prompt_ids, answer, effort), completions in zip(candidates, all_completions):
+        non_empty = [c for c in completions if c]
+        if not non_empty:
+            continue
+        target_budget = _effort_budget(cfg, effort)
+        scored = []
+        for comp_ids in non_empty:
+            decoded = tok.decode(comp_ids, skip_special_tokens=True)
+            reward, is_correct = _score_completion(
+                decoded,
+                answer,
+                len(comp_ids),
+                target_budget,
+                format_reward=format_reward,
+                budget_penalty=budget_penalty,
+            )
+            scored.append((comp_ids, reward, is_correct))
+        rewards = torch.tensor([s[1] for s in scored], dtype=torch.float32)
+        reward_sum += float(rewards.sum().item())
+        reward_count += len(scored)
+        if len(accepted) >= needed:
+            continue
+        n_correct = sum(1 for s in scored if s[2])
+        if n_correct == 0 or n_correct == len(scored) or float(rewards.std(unbiased=False).item()) == 0.0:
+            continue
+        comp_only = [s[0] for s in scored]
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            old_logps = _completion_logprobs_batch(model, prompt_ids, comp_only, device)
+            ref_logps = _completion_logprobs_batch(ref_model, prompt_ids, comp_only, device)
+        rollouts = []
+        for (comp_ids, reward, is_correct), old_logp, ref_logp in zip(scored, old_logps, ref_logps):
+            if old_logp.numel() == 0 or ref_logp.numel() == 0:
+                continue
+            rollouts.append((comp_ids, old_logp.detach(), ref_logp.detach(), reward, is_correct))
+        if not rollouts:
+            continue
+        r_vec = torch.tensor([r[3] for r in rollouts], dtype=torch.float32)
+        n_c = sum(1 for r in rollouts if r[4])
+        if n_c == 0 or n_c == len(rollouts) or float(r_vec.std(unbiased=False).item()) == 0.0:
+            continue
+        advantages = (r_vec - r_vec.mean()).tolist()
+        accepted.append((prompt_ids, rollouts, advantages))
+    if was_training:
+        model.train()
+    return accepted, reward_sum, reward_count
 
 
 def _eval_split_examples(cfg: Config) -> dict[str, list[tuple[str, str]]]:
@@ -414,8 +651,11 @@ def evaluate_grpo(model: Model, cfg: Config, tok, device: torch.device) -> tuple
     eval_budget = max(_effort_budget(cfg, "medium"), int(getattr(cfg, "grpo_max_new_tokens", 512)))
     max_prompt = max(1, cfg.max_seq_len - min(eval_budget, cfg.max_seq_len - 1))
     scores: dict[str, float] = {}
+    eval_batch = max(1, int(getattr(cfg, "grpo_rollout_prompts", 8)) * max(1, int(getattr(cfg, "grpo_group_size", 8)) // 2))
     for name, items in benchmarks.items():
         correct = 0
+        prompt_ids_all = []
+        answers_all = []
         for question, ans in items:
             prompt_text = tok.apply_chat_template(
                 [
@@ -425,11 +665,17 @@ def evaluate_grpo(model: Model, cfg: Config, tok, device: torch.device) -> tuple
                 tokenize=False,
                 add_generation_prompt=True,
             )
-            prompt_ids = tok(prompt_text, add_special_tokens=False).input_ids[-max_prompt:]
-            comp_ids = _sample_completion(model, tok, prompt_ids, eval_budget, 0.0, device)
-            pred = extract_answer(tok.decode(comp_ids, skip_special_tokens=True))
-            if pred == ans:
-                correct += 1
+            prompt_ids_all.append(tok(prompt_text, add_special_tokens=False).input_ids[-max_prompt:])
+            answers_all.append(ans)
+        for b0 in range(0, len(prompt_ids_all), eval_batch):
+            sub_p = prompt_ids_all[b0 : b0 + eval_batch]
+            sub_a = answers_all[b0 : b0 + eval_batch]
+            comps = _sample_multi_prompts(model, tok, sub_p, 1, eval_budget, 0.0, device)
+            for comp_group, ans in zip(comps, sub_a):
+                comp_ids = comp_group[0] if comp_group else []
+                pred = extract_answer(tok.decode(comp_ids, skip_special_tokens=True))
+                if pred == ans:
+                    correct += 1
         scores[f"{name}_acc"] = correct / len(items)
     try:
         lm_loss, _ = evaluate_lm(model, cfg, tok, device)
@@ -533,51 +779,54 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
         loss_sum = 0.0
         active_groups = []
         max_attempts = cfg.grpo_prompts_per_step * max_resample_factor
-        for _ in range(max_attempts):
-            if len(active_groups) >= cfg.grpo_prompts_per_step:
-                break
-            try:
-                question, answer = next(prompt_iter)
-            except StopIteration:
-                stream_epoch += 1
-                prompt_iter = iter(_prompt_stream(cfg, seed_offset=stream_epoch))
+        rollout_prompts = max(1, int(getattr(cfg, "grpo_rollout_prompts", cfg.grpo_prompts_per_step)))
+        attempts_used = 0
+        while len(active_groups) < cfg.grpo_prompts_per_step and attempts_used < max_attempts:
+            batch_p = min(rollout_prompts, max_attempts - attempts_used)
+            candidates = []
+            for _ in range(batch_p):
                 try:
                     question, answer = next(prompt_iter)
-                except StopIteration as exc:
-                    raise RuntimeError("No GRPO prompt sources available") from exc
-            effort = effort_rng.choices(("low", "medium", "high"), weights=(0.3, 0.4, 0.3), k=1)[0]
-            prompt_text = tok.apply_chat_template(
-                [
-                    {"role": "system", "content": effort_system_prompt(effort)},
-                    {"role": "user", "content": question},
-                ],
-                tokenize=False,
-                add_generation_prompt=True,
+                except StopIteration:
+                    stream_epoch += 1
+                    prompt_iter = iter(_prompt_stream(cfg, seed_offset=stream_epoch))
+                    try:
+                        question, answer = next(prompt_iter)
+                    except StopIteration as exc:
+                        raise RuntimeError("No GRPO prompt sources available") from exc
+                effort = effort_rng.choices(("low", "medium", "high"), weights=(0.3, 0.4, 0.3), k=1)[0]
+                prompt_text = tok.apply_chat_template(
+                    [
+                        {"role": "system", "content": effort_system_prompt(effort)},
+                        {"role": "user", "content": question},
+                    ],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                prompt_ids = tok(prompt_text, add_special_tokens=False).input_ids
+                if len(prompt_ids) > max_prompt:
+                    prompt_ids = prompt_ids[-max_prompt:]
+                candidates.append((prompt_ids, answer, effort))
+            attempts_used += len(candidates)
+            needed = cfg.grpo_prompts_per_step - len(active_groups)
+            accepted, b_rsum, b_rcnt = _score_candidate_batch(
+                model, ref_model, tok, candidates, needed, cfg, device
             )
-            prompt_ids = tok(prompt_text, add_special_tokens=False).input_ids
-            if len(prompt_ids) > max_prompt:
-                prompt_ids = prompt_ids[-max_prompt:]
-            rollouts = _rollouts_for_prompt(model, ref_model, tok, prompt_ids, answer, effort, cfg, device)
-            if not rollouts:
-                continue
-            rewards = torch.tensor([r[3] for r in rollouts], dtype=torch.float32)
-            reward_sum += float(rewards.sum().item())
-            reward_count += len(rollouts)
-            n_correct = sum(1 for r in rollouts if r[4])
-            if n_correct == 0 or n_correct == len(rollouts) or float(rewards.std(unbiased=False).item()) == 0.0:
-                continue
-            advantages = (rewards - rewards.mean()).tolist()
-            active_groups.append((prompt_ids, rollouts, advantages))
+            reward_sum += b_rsum
+            reward_count += b_rcnt
+            active_groups.extend(accepted)
         total_tokens = sum(int(old_logp.numel()) for _, rollouts, _ in active_groups for _, old_logp, _, _, _ in rollouts)
         total_seqs = sum(len(rollouts) for _, rollouts, _ in active_groups)
         if total_tokens > 0 and total_seqs > 0:
             for prompt_ids, rollouts, advantages in active_groups:
-                for (comp_ids, old_logp, ref_logp, _, _), adv in zip(rollouts, advantages):
-                    adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
-                    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                        new_logp = _completion_logprobs(model, prompt_ids, comp_ids, device)
+                comp_list = [r[0] for r in rollouts]
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    new_logps = _completion_logprobs_batch(model, prompt_ids, comp_list, device)
+                    group_loss = torch.zeros((), dtype=torch.float32, device=device)
+                    for new_logp, (_, old_logp, ref_logp, _, _), adv in zip(new_logps, rollouts, advantages):
                         if new_logp.numel() == 0:
                             continue
+                        adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
                         kl_tok = _kl_k3(new_logp, ref_logp)
                         if loss_type == "sapo":
                             ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
@@ -603,7 +852,9 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                             tok_loss_sum = (pg_tok + cfg.grpo_kl_coef * kl_tok).sum()
                             loss_piece = tok_loss_sum / total_tokens
                             loss_sum += float(tok_loss_sum.item())
-                    loss_piece.backward()
+                        group_loss = group_loss + loss_piece
+                if group_loss.requires_grad:
+                    group_loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimizer.step()
         last_completed = step

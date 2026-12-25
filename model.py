@@ -13,6 +13,7 @@ except ImportError:
     _raw_flex_attention = None
     _HAS_FLEX = False
 
+_HAS_FLEX_ATTENTION = _HAS_FLEX
 _COMPILED_FLEX = None
 
 
@@ -102,7 +103,16 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("sin_cached", emb.sin()[None, None, :, :], persistent=False)
         self.max_cached = seq_len
 
-    def forward(self, seq_len: int, pos_offset: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, seq_len: int, pos_offset: int = 0, pos_ids: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        if pos_ids is not None:
+            end = int(pos_ids.max().item()) + 1 if pos_ids.numel() > 0 else 1
+            if end > self.max_cached:
+                self._build_cache(end)
+            cos = self.cos_cached[0, 0, pos_ids]
+            sin = self.sin_cached[0, 0, pos_ids]
+            if cos.ndim == 2:
+                return cos.unsqueeze(1).unsqueeze(2), sin.unsqueeze(1).unsqueeze(2)
+            return cos.unsqueeze(1), sin.unsqueeze(1)
         end = pos_offset + seq_len
         if end > self.max_cached:
             self._build_cache(end)
@@ -403,12 +413,14 @@ class Model(nn.Module):
         eos_token_id: int | None = None,
         block_masks: tuple | None = None,
         return_mtp: bool = False,
+        pos_ids: torch.Tensor | None = None,
+        key_padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple:
         past_len = past_key_values[0][0].shape[2] if past_key_values else 0
         if pos_offset is None:
             pos_offset = past_len
         T = input_ids.shape[1]
-        if pos_offset + T > self.cfg.max_seq_len:
+        if pos_ids is None and pos_offset + T > self.cfg.max_seq_len:
             raise ValueError(
                 f"sequence end {pos_offset + T} exceeds max_seq_len {self.cfg.max_seq_len}"
             )
@@ -423,7 +435,18 @@ class Model(nn.Module):
         global_bm = block_masks[0] if block_masks is not None else None
         local_bm = block_masks[1] if block_masks is not None else None
         has_local = self.cfg.sliding_window > 0 and self.cfg.global_attention_every > 1
-        if T > 1 and block_masks is None:
+        if T == 1 and past_len > 0:
+            if key_padding_mask is not None:
+                global_mask = key_padding_mask[:, None, None, :]
+                if has_local and kv_len > self.cfg.sliding_window:
+                    local_mask = global_mask.clone()
+                    local_mask[:, :, :, : kv_len - self.cfg.sliding_window] = False
+                else:
+                    local_mask = global_mask
+            elif has_local and kv_len > self.cfg.sliding_window:
+                local_mask = torch.ones((1, 1, 1, kv_len), dtype=torch.bool, device=x.device)
+                local_mask[:, :, :, : kv_len - self.cfg.sliding_window] = False
+        elif T > 1 and block_masks is None:
             if past_len > 0:
                 q_pos = torch.arange(past_len, kv_len, device=x.device)
                 k_pos = torch.arange(kv_len, device=x.device)
@@ -450,7 +473,7 @@ class Model(nn.Module):
         present_key_values = [] if use_cache else None
         for i, layer in enumerate(self.layers):
             rope = self.rope_local if layer.local else self.rope_global
-            cos, sin = rope(T, pos_offset)
+            cos, sin = rope(T, pos_offset, pos_ids=pos_ids)
             layer_bm = local_bm if layer.local else global_bm
             layer_mask = None if layer_bm is not None else (local_mask if layer.local else global_mask)
             layer_past = past_key_values[i] if past_key_values is not None else None

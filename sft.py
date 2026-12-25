@@ -739,7 +739,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                 seq_len = int(xb.shape[1])
                 if seq_len not in flex_cache:
                     try:
-                        flex_cache[seq_len] = build_flex_masks(xb, cfg)
+                        flex_cache[seq_len] = build_flex_masks(xb, None, cfg.sliding_window, cfg.global_attention_every)
                     except Exception as exc:
                         print(f"[sft] flex_attention disabled: {type(exc).__name__}: {exc}")
                         use_flex = False
