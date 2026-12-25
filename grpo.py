@@ -1,3 +1,4 @@
+import json
 import os
 import random
 import re
@@ -9,7 +10,7 @@ from checkpoints import build_payload, read_status, save_payload, save_status, s
 from config import Config
 from data import Source, stream_source
 from model import Model
-from sft import effort_system_prompt
+from sft import _extract_tools_list, _parse_json_or_literal, effort_system_prompt, format_tools_system_block
 from train import _lr_multiplier, _strip_compile_prefix, build_adamw, evaluate as evaluate_lm, load_model_checkpoint
 
 MATH_CONFIGS = (
@@ -22,6 +23,7 @@ MATH_CONFIGS = (
     "precalculus",
 )
 _OPENMATH_SOURCE = Source("openmath_cot", "nvidia/OpenMathReasoning", None, "cot", ("problem", "expected_answer"))
+_APIGEN_TOOL_SOURCE = Source("apigen_tool_grpo", "argilla/apigen-function-calling", None, "train", ("query", "tools", "answers"))
 
 
 def _extract_boxed(text: str) -> str | None:
@@ -103,6 +105,64 @@ def _has_think_format(text: str) -> bool:
     return open_idx != -1 and close_idx > open_idx and boxed_idx > close_idx
 
 
+def _canonicalize_json_value(val):
+    if isinstance(val, bool) or val is None:
+        return val
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return int(f) if f.is_integer() else round(f, 10)
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, list):
+        return [_canonicalize_json_value(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): _canonicalize_json_value(v) for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))}
+    return str(val)
+
+
+def _canonical_tool_calls_list(calls: list) -> list[tuple[str, str]] | None:
+    if not isinstance(calls, list) or not calls:
+        return None
+    out: list[tuple[str, str]] = []
+    for item in calls:
+        if not isinstance(item, dict) or not item.get("name"):
+            return None
+        args = item.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                return None
+        if not isinstance(args, dict):
+            return None
+        canon_args = json.dumps(_canonicalize_json_value(args), sort_keys=True, ensure_ascii=False)
+        out.append((str(item["name"]).strip(), canon_args))
+    out.sort()
+    return out
+
+
+def extract_tool_calls(text: str) -> list[tuple[str, str]] | None:
+    body = text.split("</think>")[-1] if "</think>" in text else text
+    raw_blocks = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", body, flags=re.DOTALL)
+    if not raw_blocks:
+        return None
+    parsed = []
+    for blk in raw_blocks:
+        try:
+            obj = json.loads(blk.strip())
+        except Exception:
+            return None
+        parsed.append(obj)
+    return _canonical_tool_calls_list(parsed)
+
+
+def _has_tool_think_format(text: str) -> bool:
+    open_idx = text.find("<think>")
+    close_idx = text.find("</think>")
+    call_idx = text.find("<tool_call>")
+    return open_idx != -1 and close_idx > open_idx and call_idx > close_idx
+
+
 def _effort_budget(cfg: Config, effort: str) -> int:
     if effort == "low":
         return int(getattr(cfg, "grpo_low_budget", 320))
@@ -113,16 +173,21 @@ def _effort_budget(cfg: Config, effort: str) -> int:
 
 def _score_completion(
     text: str,
-    answer: str,
+    answer,
     comp_len: int,
     target_budget: int,
     *,
     format_reward: float = 0.0,
     budget_penalty: float = 0.15,
 ) -> tuple[float, bool]:
-    pred = extract_answer(text)
-    has_fmt = _has_think_format(text)
-    is_correct = pred == answer
+    if isinstance(answer, list):
+        pred = extract_tool_calls(text)
+        has_fmt = _has_tool_think_format(text)
+        is_correct = pred is not None and pred == answer
+    else:
+        pred = extract_answer(text)
+        has_fmt = _has_think_format(text)
+        is_correct = pred == answer
     if is_correct:
         base = 1.0 if has_fmt else 0.85
         if budget_penalty > 0.0 and target_budget > 0 and comp_len > target_budget:
@@ -199,12 +264,27 @@ def _arc_prompts(cfg: Config, seed_offset: int = 0):
             yield prompt, ans
 
 
+def _tool_prompts(cfg: Config, seed_offset: int = 0):
+    skip_n = max(64, int(getattr(cfg, "grpo_eval_samples", 64)))
+    for ex in stream_source(_APIGEN_TOOL_SOURCE, seed=cfg.seed + seed_offset, buffer_size=256, data_dir=cfg.data_dir):
+        ex_id = ex.get("id")
+        if isinstance(ex_id, int) and ex_id < skip_n * 2:
+            continue
+        query = (ex.get("query") or "").strip()
+        tools = _extract_tools_list(ex.get("tools"))
+        raw_ans = _parse_json_or_literal(ex.get("answers"))
+        canon = _canonical_tool_calls_list(raw_ans)
+        if query and tools and canon is not None:
+            yield query, canon, format_tools_system_block(tools)
+
+
 def _prompt_stream(cfg: Config, seed_offset: int = 0):
     sources = [
-        ("gsm8k", getattr(cfg, "grpo_gsm8k_weight", 0.30), lambda: _gsm8k_prompts(cfg, seed_offset)),
-        ("math", getattr(cfg, "grpo_math_weight", 0.30), lambda: _math_prompts(cfg, seed_offset)),
-        ("openmath", getattr(cfg, "grpo_openmath_weight", 0.20), lambda: _openmath_prompts(cfg, seed_offset)),
-        ("arc", getattr(cfg, "grpo_arc_weight", 0.20), lambda: _arc_prompts(cfg, seed_offset)),
+        ("gsm8k", getattr(cfg, "grpo_gsm8k_weight", 0.30), lambda: ((q, a, "") for q, a in _gsm8k_prompts(cfg, seed_offset))),
+        ("math", getattr(cfg, "grpo_math_weight", 0.35), lambda: ((q, a, "") for q, a in _math_prompts(cfg, seed_offset))),
+        ("openmath", getattr(cfg, "grpo_openmath_weight", 0.25), lambda: ((q, a, "") for q, a in _openmath_prompts(cfg, seed_offset))),
+        ("tool", getattr(cfg, "grpo_tool_weight", 0.10), lambda: _tool_prompts(cfg, seed_offset)),
+        ("arc", getattr(cfg, "grpo_arc_weight", 0.0), lambda: ((q, a, "") for q, a in _arc_prompts(cfg, seed_offset))),
     ]
     sources = [s for s in sources if s[1] > 0]
     rng = random.Random(cfg.seed + seed_offset)
@@ -640,6 +720,23 @@ def _eval_split_examples(cfg: Config) -> dict[str, list[tuple[str, str]]]:
     except Exception as exc:
         print(f"[grpo] arc eval skipped: {type(exc).__name__}: {exc}")
 
+    try:
+        ds = load_dataset("argilla/apigen-function-calling", split="train", cache_dir=cache_dir)
+        items = []
+        for ex in ds:
+            query = (ex.get("query") or "").strip()
+            tools = _extract_tools_list(ex.get("tools"))
+            raw_ans = _parse_json_or_literal(ex.get("answers"))
+            canon = _canonical_tool_calls_list(raw_ans)
+            if query and tools and canon is not None:
+                items.append((query, canon, format_tools_system_block(tools)))
+                if len(items) >= per_bench:
+                    break
+        if items:
+            out["tool"] = items
+    except Exception as exc:
+        print(f"[grpo] tool eval skipped: {type(exc).__name__}: {exc}")
+
     return out
 
 
@@ -656,10 +753,17 @@ def evaluate_grpo(model: Model, cfg: Config, tok, device: torch.device) -> tuple
         correct = 0
         prompt_ids_all = []
         answers_all = []
-        for question, ans in items:
+        for entry in items:
+            if len(entry) == 3:
+                question, ans, extra_sys = entry
+            else:
+                question, ans, extra_sys = entry[0], entry[1], ""
+            sys_content = effort_system_prompt("medium")
+            if extra_sys:
+                sys_content = f"{sys_content}\n\n{extra_sys}"
             prompt_text = tok.apply_chat_template(
                 [
-                    {"role": "system", "content": effort_system_prompt("medium")},
+                    {"role": "system", "content": sys_content},
                     {"role": "user", "content": question},
                 ],
                 tokenize=False,
@@ -673,9 +777,15 @@ def evaluate_grpo(model: Model, cfg: Config, tok, device: torch.device) -> tuple
             comps = _sample_multi_prompts(model, tok, sub_p, 1, eval_budget, 0.0, device)
             for comp_group, ans in zip(comps, sub_a):
                 comp_ids = comp_group[0] if comp_group else []
-                pred = extract_answer(tok.decode(comp_ids, skip_special_tokens=True))
-                if pred == ans:
-                    correct += 1
+                decoded = tok.decode(comp_ids, skip_special_tokens=True)
+                if isinstance(ans, list):
+                    pred = extract_tool_calls(decoded)
+                    if pred is not None and pred == ans:
+                        correct += 1
+                else:
+                    pred = extract_answer(decoded)
+                    if pred == ans:
+                        correct += 1
         scores[f"{name}_acc"] = correct / len(items)
     try:
         lm_loss, _ = evaluate_lm(model, cfg, tok, device)
@@ -786,18 +896,21 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             candidates = []
             for _ in range(batch_p):
                 try:
-                    question, answer = next(prompt_iter)
+                    question, answer, extra_sys = next(prompt_iter)
                 except StopIteration:
                     stream_epoch += 1
                     prompt_iter = iter(_prompt_stream(cfg, seed_offset=stream_epoch))
                     try:
-                        question, answer = next(prompt_iter)
+                        question, answer, extra_sys = next(prompt_iter)
                     except StopIteration as exc:
                         raise RuntimeError("No GRPO prompt sources available") from exc
                 effort = effort_rng.choices(("low", "medium", "high"), weights=(0.3, 0.4, 0.3), k=1)[0]
+                sys_content = effort_system_prompt(effort)
+                if extra_sys:
+                    sys_content = f"{sys_content}\n\n{extra_sys}"
                 prompt_text = tok.apply_chat_template(
                     [
-                        {"role": "system", "content": effort_system_prompt(effort)},
+                        {"role": "system", "content": sys_content},
                         {"role": "user", "content": question},
                     ],
                     tokenize=False,

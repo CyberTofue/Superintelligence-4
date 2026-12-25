@@ -42,8 +42,8 @@
 ## Training Pipeline
 
 1. **Pretraining**: 500B tokens (`1,048,576` tokens/step) across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with depth-2 MTP lookahead, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
-2. **Supervised Fine-Tuning**: multi-source effort-bucketed CoT and multi-turn chat distillation (OpenMathInstruct-2, MetaMathQA, GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, SciQ, AI2 ARC, plus Llama-Nemotron Chat and SmolTalk2) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`, up to 6144 reasoning tokens) with length-sorted microbatching, zero weight decay, per-turn assistant loss masking, held-out validation checkpointing, and live greedy benchmark evals.
-3. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, per-sequence normalized loss, strict accuracy-only dynamic sampling, parallel multi-prompt KV-cached rollouts, effort-budget rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
+2. **Supervised Fine-Tuning**: multi-source effort-bucketed CoT, multi-turn chat, and native tool-calling distillation (OpenMathInstruct-2, MetaMathQA, GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, SciQ, AI2 ARC, Llama-Nemotron Chat, SmolTalk2, Hermes Reasoning Tool Use, SmolAgents Tool Traces, and APIGen Function Calling) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`, up to 6144 reasoning tokens) and Hermes/Qwen3-style `<tool_call>` / `<tool_response>` function calling with length-sorted microbatching, zero weight decay, per-turn assistant loss masking, held-out validation checkpointing, and live greedy benchmark evals.
+3. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, per-sequence normalized loss, strict accuracy-only dynamic sampling, parallel multi-prompt KV-cached rollouts, effort-budget rewards, verifiable math + strict JSON tool-call rewards, held-out GSM8K/MATH/ARC/Tool + WikiText-103 eval).
 
 ## Reasoning Effort Levels
 
@@ -53,6 +53,10 @@ Control reasoning depth at inference time via the system prompt:
 - `Reasoning effort: low` (concise reasoning)
 - `Reasoning effort: medium` (balanced step-by-step reasoning)
 - `Reasoning effort: high` (extended multi-step reasoning)
+
+## Tool Calling
+
+Superintelligence 4 supports native function calling using the standard Hermes/Qwen3 `<tool_call>` and `<tool_response>` XML/JSON convention (compatible with `transformers`, `vLLM --tool-call-parser hermes`, `llama.cpp`, and `Ollama`). Pass OpenAI-style `tools=[...]` directly to `tokenizer.apply_chat_template(...)`.
 
 ## Project Structure
 
