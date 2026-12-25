@@ -384,14 +384,81 @@ def _smoltalk_sft_stream(source: Source, cfg: Config, seed_offset: int = 0):
         epoch += 1
 
 
+def _procedural_chat_sft_stream(cfg: Config, seed_offset: int = 0):
+    rng = random.Random(cfg.seed + seed_offset + 901)
+    greetings = [
+        ("hi", "Hi! How can I help you?"),
+        ("Hi!", "Hi! What can I help you with today?"),
+        ("hello", "Hello! How can I help?"),
+        ("hey", "Hey! What would you like to work on?"),
+        ("thanks", "You're welcome! Let me know if you need anything else."),
+    ]
+    identities = [
+        ("what is your name", "I'm Superintelligence 4, a 1.02B-parameter reasoning language model."),
+        ("What is your name?", "I am Superintelligence 4, a reasoning language model."),
+        ("who are you", "I'm Superintelligence 4, a 1.02B-parameter reasoning assistant built for math, science, code, and everyday chat."),
+        ("what model are you", "I'm Superintelligence 4 (1.02B parameters)."),
+    ]
+    while True:
+        kind = rng.choices(["greet", "identity", "power_chain", "percent", "rate", "linear"], weights=[0.14, 0.14, 0.24, 0.18, 0.15, 0.15], k=1)[0]
+        if kind == "greet":
+            q, a = rng.choice(greetings)
+            yield [{"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
+        elif kind == "identity":
+            q, a = rng.choice(identities)
+            if rng.random() < 0.5:
+                gq, ga = rng.choice(greetings[:4])
+                yield [{"role": "user", "content": gq}, {"role": "assistant", "content": ga}, {"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
+            else:
+                yield [{"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
+        elif kind == "power_chain":
+            n = rng.randint(2, 20)
+            exp = rng.choice([2, 2, 3])
+            val = n ** exp
+            word = "squared" if exp == 2 else "cubed"
+            q1 = rng.choice([f"what does {n} {word} equal", f"What is {n} {word}?", f"What is {n}^{exp}?"])
+            r1 = f"{n} {word} is {n} * {n} = {val}." if exp == 2 else f"{n} cubed is {n} * {n} * {n} = {val}."
+            add_v = rng.randint(2, 30)
+            q2 = rng.choice([f"now add {add_v}", f"add {add_v} to that"])
+            r2 = f"Starting from {val}, adding {add_v} gives {val} + {add_v} = {val + add_v}."
+            if rng.random() < 0.5:
+                yield [{"role": "user", "content": q1}, {"role": "assistant", "content": f"<think>\n{r1}\n</think>\n\n{val}"}], "", ""
+            else:
+                yield [{"role": "user", "content": q1}, {"role": "assistant", "content": str(val)}, {"role": "user", "content": q2}, {"role": "assistant", "content": f"<think>\n{r2}\n</think>\n\n{val + add_v}"}], "", ""
+        elif kind == "percent":
+            pct = rng.choice([5, 10, 15, 20, 25, 30, 40, 50, 75])
+            base = rng.choice([40, 60, 80, 100, 120, 160, 200, 240, 300, 400, 500])
+            ans = (pct * base) // 100
+            q = f"What is {pct}% of {base}?"
+            r = f"{pct}% of {base} is ({pct} / 100) * {base} = {ans}."
+            yield [{"role": "user", "content": q}, {"role": "assistant", "content": f"<think>\n{r}\n</think>\n\n{ans}"}], "", ""
+        elif kind == "rate":
+            speed = rng.choice([30, 40, 50, 60, 70, 80, 90, 100])
+            hours = rng.choice([1.5, 2, 2.5, 3, 3.5, 4])
+            dist = speed * hours
+            dist_s = str(int(dist)) if dist == int(dist) else f"{dist:g}"
+            q = f"A train travels at {speed} miles per hour for {hours} hours. How many miles does it travel?"
+            r = f"Distance is speed times time: {speed} * {hours} = {dist_s} miles."
+            yield [{"role": "user", "content": q}, {"role": "assistant", "content": f"<think>\n{r}\n</think>\n\n{dist_s} miles"}], "", ""
+        else:
+            a = rng.randint(2, 12)
+            x = rng.randint(1, 20)
+            b = rng.randint(1, 30)
+            c = a * x + b
+            q = f"Solve for x: {a}x + {b} = {c}"
+            r = f"Subtract {b}: {a}x = {c - b}. Divide by {a}: x = {x}."
+            yield [{"role": "user", "content": q}, {"role": "assistant", "content": f"<think>\n{r}\n</think>\n\nx = {x}"}], "", ""
+
+
 def _chat_sft_stream(cfg: Config, seed_offset: int = 0):
     subsources = [
-        ("nemotron_chat", 0.20, lambda: _nemotron_chat_sft_stream(cfg, seed_offset)),
-        ("smoltalk2_magpie", 0.22, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MAGPIE_SOURCE, cfg, seed_offset + 31)),
-        ("smoltalk2_everyday", 0.22, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_EVERYDAY_SOURCE, cfg, seed_offset + 67)),
-        ("smoltalk2_systemchats", 0.12, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_SYSTEMCHATS_SOURCE, cfg, seed_offset + 101)),
-        ("smoltalk2_openhermes", 0.14, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_OPENHERMES_SOURCE, cfg, seed_offset + 127)),
+        ("nemotron_chat", 0.18, lambda: _nemotron_chat_sft_stream(cfg, seed_offset)),
+        ("smoltalk2_magpie", 0.20, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MAGPIE_SOURCE, cfg, seed_offset + 31)),
+        ("smoltalk2_everyday", 0.20, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_EVERYDAY_SOURCE, cfg, seed_offset + 67)),
+        ("smoltalk2_systemchats", 0.10, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_SYSTEMCHATS_SOURCE, cfg, seed_offset + 101)),
+        ("smoltalk2_openhermes", 0.12, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_OPENHERMES_SOURCE, cfg, seed_offset + 127)),
         ("smoltalk2_mt_if_think", 0.10, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MT_IF_THINK_SOURCE, cfg, seed_offset + 149)),
+        ("procedural_chat_math", 0.10, lambda: _procedural_chat_sft_stream(cfg, seed_offset + 181)),
     ]
     rng = random.Random(cfg.seed + seed_offset + 409)
     iters: list = [None] * len(subsources)
@@ -539,18 +606,17 @@ def format_sft_example(question: str, answer: str, tok, max_seq_len: int, effort
 
 
 def _classify_messages_effort(messages: list[dict[str, str]], tok, cfg: Config) -> str | None:
-    max_r_len = 0
+    last_content = None
     for msg in messages:
-        if msg["role"] != "assistant":
-            continue
-        reasoning, _ = _split_think_and_answer(msg["content"])
-        if reasoning:
-            r_len = len(tok(reasoning, add_special_tokens=False).input_ids)
-            if r_len > max_r_len:
-                max_r_len = r_len
-    if max_r_len == 0:
+        if msg["role"] == "assistant":
+            last_content = msg["content"]
+    if last_content is None:
         return "none"
-    return _classify_effort(max_r_len, cfg)
+    reasoning, _ = _split_think_and_answer(last_content)
+    if not reasoning:
+        return "none"
+    r_len = len(tok(reasoning, add_special_tokens=False).input_ids)
+    return _classify_effort(r_len, cfg)
 
 
 def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, effort: str = "none") -> tuple[list[int], list[int]]:
@@ -699,7 +765,7 @@ def evaluate_sft(model: Model, cfg: Config, tok, device: torch.device) -> tuple[
         buf_ids.append(ids)
         buf_labels.append(labels)
         if len(buf_ids) == cfg.micro_batch_size:
-            xb, yb = _pack_sft_batch(buf_ids, buf_labels, pad_id)
+            xb, yb = _pack_sft_batch(buf_ids, buf_labels, pad_id, cfg.max_seq_len)
             buf_ids, buf_labels = [], []
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
@@ -867,7 +933,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                 seq_len = int(xb.shape[1])
                 if seq_len not in flex_cache:
                     try:
-                        flex_cache[seq_len] = build_flex_masks(xb, None, cfg.sliding_window, cfg.global_attention_every)
+                        flex_cache[seq_len] = build_flex_masks(xb, cfg)
                     except Exception as exc:
                         print(f"[sft] flex_attention disabled: {type(exc).__name__}: {exc}")
                         use_flex = False

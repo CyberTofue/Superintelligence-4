@@ -112,7 +112,7 @@ class Config:
     grpo_max_resample_factor: int = 8
     grpo_rollout_prompts: int = 2
     grpo_eval_interval: int = 100
-    grpo_eval_samples: int = 32
+    grpo_eval_samples: int = 64
     grpo_gsm8k_weight: float = 0.35
     grpo_math_weight: float = 0.35
     grpo_openmath_weight: float = 0.30

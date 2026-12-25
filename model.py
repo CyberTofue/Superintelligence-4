@@ -40,10 +40,14 @@ def _get_flex_attention():
     return _COMPILED_FLEX
 
 
-def build_flex_masks(input_ids: torch.Tensor, eos_token_id: int | None, sliding_window: int, global_attention_every: int):
+def build_flex_masks(input_ids: torch.Tensor, cfg: Config, eos_token_id: int | None = None):
     if not _HAS_FLEX or input_ids.device.type != "cuda":
         return None
     B, T = input_ids.shape
+    if T <= 1:
+        return None
+    sliding_window = cfg.sliding_window
+    global_attention_every = cfg.global_attention_every
     has_eos = eos_token_id is not None and bool((input_ids[:, :-1] == eos_token_id).any().item())
     has_local = sliding_window > 0 and global_attention_every > 1
     if not has_eos and not (has_local and T > sliding_window):
@@ -52,17 +56,17 @@ def build_flex_masks(input_ids: torch.Tensor, eos_token_id: int | None, sliding_
         doc_ids = F.pad((input_ids[:, :-1] == eos_token_id).cumsum(dim=1), (1, 0))
         def global_mod(b, h, q_idx, kv_idx):
             return (q_idx >= kv_idx) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
-        global_bm = create_block_mask(global_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=input_ids.device)
+        global_bm = create_block_mask(global_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=input_ids.device, _compile=True)
         if has_local:
             def local_mod(b, h, q_idx, kv_idx):
                 return (q_idx >= kv_idx) & (q_idx - kv_idx < sliding_window) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
-            local_bm = create_block_mask(local_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=input_ids.device)
+            local_bm = create_block_mask(local_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=input_ids.device, _compile=True)
         else:
             local_bm = None
         return global_bm, local_bm
     def local_only(b, h, q_idx, kv_idx):
         return (q_idx >= kv_idx) & (q_idx - kv_idx < sliding_window)
-    local_bm = create_block_mask(local_only, B=None, H=None, Q_LEN=T, KV_LEN=T, device=input_ids.device)
+    local_bm = create_block_mask(local_only, B=None, H=None, Q_LEN=T, KV_LEN=T, device=input_ids.device, _compile=True)
     return None, local_bm
 
 
@@ -406,7 +410,7 @@ class Model(nn.Module):
         logits = self.lm_head(self.norm(h))
         if self.cfg.logit_softcap > 0:
             cap = self.cfg.logit_softcap
-            logits = cap * torch.tanh(logits / cap)
+            logits = (torch.tanh(logits.float() / cap) * cap).to(logits.dtype)
         return logits
 
     def forward(
@@ -452,7 +456,19 @@ class Model(nn.Module):
                 local_mask = torch.ones((1, 1, 1, kv_len), dtype=torch.bool, device=x.device)
                 local_mask[:, :, :, : kv_len - self.cfg.sliding_window] = False
         elif T > 1 and block_masks is None:
-            if past_len > 0:
+            if key_padding_mask is not None and not bool(key_padding_mask.all().item()):
+                q_pos = torch.arange(past_len, kv_len, device=x.device)
+                k_pos = torch.arange(kv_len, device=x.device)
+                causal = k_pos[None, :] <= q_pos[:, None]
+                k_valid = key_padding_mask[:, None, None, :]
+                q_valid = key_padding_mask[:, past_len:kv_len]
+                diag = k_pos[None, :] == q_pos[:, None]
+                safe_self = (~q_valid[:, None, :, None]) & diag[None, None, :, :]
+                global_mask = (causal[None, None, :, :] & k_valid) | safe_self
+                if has_local:
+                    win = k_pos[None, :] >= q_pos[:, None] - (self.cfg.sliding_window - 1)
+                    local_mask = (causal[None, None, :, :] & win[None, None, :, :] & k_valid) | safe_self
+            elif past_len > 0:
                 q_pos = torch.arange(past_len, kv_len, device=x.device)
                 k_pos = torch.arange(kv_len, device=x.device)
                 global_mask = k_pos[None, :] <= q_pos[:, None]

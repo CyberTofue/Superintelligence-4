@@ -881,6 +881,22 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                 if best_metric is None or val_acc > best_metric:
                     best_metric = val_acc
                     save_grpo_checkpoint(best_path, step, model, ref_model, optimizer, cfg, complete=False, metrics=metrics)
+            was_tr = model.training
+            try:
+                model.eval()
+                t1_txt = tok.apply_chat_template([{"role": "system", "content": effort_system_prompt("medium")}, {"role": "user", "content": "Hi!"}], tokenize=False, add_generation_prompt=True)
+                t1_ids = _sample_completion(model, tok, tok(t1_txt, add_special_tokens=False).input_ids, 96, 0.0, device)
+                t1_out = tok.decode(t1_ids, skip_special_tokens=True).strip()
+                t1_clean = t1_out.split("</think>")[-1].strip() if "</think>" in t1_out else t1_out
+                t2_txt = tok.apply_chat_template([{"role": "system", "content": effort_system_prompt("medium")}, {"role": "user", "content": "Hi!"}, {"role": "assistant", "content": t1_clean}, {"role": "user", "content": "What is 3 squared?"}], tokenize=False, add_generation_prompt=True)
+                t2_ids = _sample_completion(model, tok, tok(t2_txt, add_special_tokens=False).input_ids, 128, 0.0, device)
+                t2_out = tok.decode(t2_ids, skip_special_tokens=True).strip()
+                print(f"[grpo chat step {step}] T1: {t1_out.replace(chr(10), ' ')[:120]} || T2: {t2_out.replace(chr(10), ' ')[:160]}")
+            except Exception:
+                pass
+            finally:
+                if was_tr:
+                    model.train()
         if save_interval > 0 and step % save_interval == 0 and step != total_steps:
             save_grpo_checkpoint(latest_path, step, model, ref_model, optimizer, cfg, complete=False, metrics=metrics)
             save_status(cfg, "grpo", complete=False, step=step, metric_name=metric_name or "reward", latest_metric=latest_metric if latest_metric is not None else avg_reward, best_metric=best_metric)

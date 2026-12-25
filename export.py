@@ -117,7 +117,12 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
             past_key_values = None
             if input_ids.shape[1] > max_len:
                 input_ids = input_ids[:, -max_len:]
-        return {"input_ids": input_ids, "past_key_values": past_key_values, "use_cache": use_cache}
+        return {
+            "input_ids": input_ids,
+            "attention_mask": kwargs.get("attention_mask"),
+            "past_key_values": past_key_values,
+            "use_cache": use_cache,
+        }
 
     def forward(self, input_ids=None, labels=None, attention_mask=None, past_key_values=None, use_cache=None, **kwargs):
         if input_ids is None:
@@ -127,11 +132,17 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
             and len(past_key_values) == len(self.inner.layers)
         )
         past = past_key_values if valid_past else None
+        pos_ids = None
+        kpm = None
+        if attention_mask is not None and attention_mask.ndim == 2 and bool((attention_mask == 0).any().item()):
+            kpm = attention_mask.bool()
+            full_pos = (attention_mask.long().cumsum(dim=-1) - 1).clamp(min=0)
+            pos_ids = full_pos[:, -input_ids.shape[1] :]
         want_cache = bool(use_cache) if use_cache is not None else False
         if want_cache:
-            logits, present_kv = self.inner(input_ids, past_key_values=past, use_cache=True)
+            logits, present_kv = self.inner(input_ids, pos_ids=pos_ids, key_padding_mask=kpm, past_key_values=past, use_cache=True)
         else:
-            logits = self.inner(input_ids, past_key_values=past, use_cache=False)
+            logits = self.inner(input_ids, pos_ids=pos_ids, key_padding_mask=kpm, past_key_values=past, use_cache=False)
             present_kv = None
         loss = None
         if labels is not None:
@@ -260,6 +271,18 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         try:
             from tokenizer import load_tokenizer
             tok = load_tokenizer(tokenizer_name, data_dir=merged["data_dir"])
+            chat_template_str = (
+                "{% for message in messages %}"
+                "{% if message['role'] == 'system' %}{{'<|system|>\n' + message['content'] + '<|end|>\n'}}"
+                "{% elif message['role'] == 'user' %}{{'<|user|>\n' + message['content'] + '<|end|>\n'}}"
+                "{% elif message['role'] == 'assistant' %}"
+                "{% set content = message['content'] %}"
+                "{% if '</think>' in content %}{% set content = content.split('</think>')[-1].lstrip() %}{% endif %}"
+                "{{'<|assistant|>\n' + content + '<|end|>\n'}}"
+                "{% endif %}{% endfor %}"
+                "{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% else %}{{ eos_token }}{% endif %}"
+            )
+            tok.chat_template = chat_template_str
             tok.save_pretrained(output_dir)
             if tok.bos_token_id is not None:
                 bos_id = int(tok.bos_token_id)
@@ -275,17 +298,6 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
                     resolved_stops.append(cand)
             if resolved_stops:
                 stop_ids = resolved_stops
-            chat_template_str = (
-                "{% for message in messages %}"
-                "{% if message['role'] == 'system' %}{{'<|system|>\n' + message['content'] + '<|end|>\n'}}"
-                "{% elif message['role'] == 'user' %}{{'<|user|>\n' + message['content'] + '<|end|>\n'}}"
-                "{% elif message['role'] == 'assistant' %}"
-                "{% set content = message['content'] %}"
-                "{% if '</think>' in content %}{% set content = content.split('</think>')[-1].lstrip() %}{% endif %}"
-                "{{'<|assistant|>\n' + content + '<|end|>\n'}}"
-                "{% endif %}{% endfor %}"
-                "{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% else %}{{ eos_token }}{% endif %}"
-            )
             with open(os.path.join(output_dir, "chat_template.jinja"), "w", encoding="utf-8") as cf:
                 cf.write(chat_template_str)
         except Exception as exc:
