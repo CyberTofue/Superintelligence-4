@@ -22,6 +22,20 @@ _SFT_MATH_CONFIGS = (
     "prealgebra",
     "precalculus",
 )
+_SFT_OPENMATH2_SOURCE = Source(
+    "openmath_instruct2_sft",
+    "nvidia/OpenMathInstruct-2",
+    None,
+    "train_1M",
+    ("problem", "generated_solution", "expected_answer"),
+)
+_SFT_METAMATH_SOURCE = Source(
+    "metamath_sft",
+    "meta-math/MetaMathQA",
+    None,
+    "train",
+    ("query", "response"),
+)
 _SFT_OPENMATH_SOURCE = Source(
     "openmath_cot_sft",
     "nvidia/OpenMathReasoning",
@@ -374,15 +388,94 @@ def _chat_sft_stream(cfg: Config, seed_offset: int = 0):
             alive.remove(idx)
 
 
+def _split_metamath(response: str) -> tuple[str, str] | None:
+    text = _strip_think_tags(response)
+    match = re.search(r"The answer is:\s*([^\n]+)", text)
+    if match:
+        final = match.group(1).strip()
+        body = text[: match.start()].strip()
+        body = re.sub(r"\n?####\s*[^\n]*$", "", body).strip()
+        if final and body:
+            return body, f"\\boxed{{{final}}}"
+    return _split_boxed_solution(text)
+
+
+def _openmath2_sft_stream(cfg: Config, seed_offset: int = 0):
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(_SFT_OPENMATH2_SOURCE, seed=cfg.seed + seed_offset + epoch, buffer_size=512, data_dir=cfg.data_dir):
+            prob = (ex.get("problem") or "").strip()
+            sol = (ex.get("generated_solution") or "").strip()
+            ans = (ex.get("expected_answer") or "").strip()
+            split = _split_boxed_solution(sol, expected=ans)
+            if not prob or split is None:
+                continue
+            yielded = True
+            yield f"{prob}\n\nPut your final answer inside \\boxed{{}}.", split[0], split[1]
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _metamath_sft_stream(cfg: Config, seed_offset: int = 0):
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(_SFT_METAMATH_SOURCE, seed=cfg.seed + seed_offset + epoch, buffer_size=512, data_dir=cfg.data_dir):
+            q = (ex.get("query") or "").strip()
+            resp = (ex.get("response") or "").strip()
+            split = _split_metamath(resp)
+            if not q or split is None:
+                continue
+            yielded = True
+            yield f"{q}\n\nPut your final answer inside \\boxed{{}}.", split[0], split[1]
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _sciq_sft_stream(cfg: Config, seed_offset: int = 0):
+    cache_dir = os.path.join(cfg.data_dir, "datasets")
+    os.makedirs(cache_dir, exist_ok=True)
+    ds = load_dataset("allenai/sciq", split="train", cache_dir=cache_dir)
+    rng = random.Random(cfg.seed + seed_offset + 521)
+    labels = ("A", "B", "C", "D")
+    epoch = 0
+    while True:
+        for ex in ds.shuffle(seed=cfg.seed + seed_offset + epoch):
+            q = (ex.get("question") or "").strip()
+            correct = (ex.get("correct_answer") or "").strip()
+            support = (ex.get("support") or "").strip()
+            distractors = [
+                (ex.get(k) or "").strip()
+                for k in ("distractor1", "distractor2", "distractor3")
+            ]
+            if not q or not correct or not support or any(not d for d in distractors):
+                continue
+            opts = [correct] + distractors
+            rng.shuffle(opts)
+            ans_idx = opts.index(correct)
+            ans_label = labels[ans_idx]
+            options_str = "\n".join(f"{lbl}. {txt}" for lbl, txt in zip(labels, opts))
+            prompt = f"{q}\n{options_str}\nPut the final answer letter inside \\boxed{{}}."
+            reasoning = f"{support}\nTherefore, option {ans_label} ({correct}) is the correct answer."
+            yield prompt, reasoning, f"\\boxed{{{ans_label}}}"
+        epoch += 1
+
+
 def _sft_example_stream(cfg: Config, seed_offset: int = 0):
     sources = [
-        ("gsm8k", getattr(cfg, "sft_gsm8k_weight", 0.16), lambda: _gsm8k_sft_stream(cfg, seed_offset)),
-        ("math", getattr(cfg, "sft_math_weight", 0.16), lambda: _math_sft_stream(cfg, seed_offset)),
-        ("openmath", getattr(cfg, "sft_openmath_weight", 0.20), lambda: _openmath_sft_stream(cfg, seed_offset)),
-        ("opencode", getattr(cfg, "sft_opencode_weight", 0.13), lambda: _opencode_sft_stream(cfg, seed_offset)),
-        ("science", getattr(cfg, "sft_science_weight", 0.08), lambda: _science_sft_stream(cfg, seed_offset)),
-        ("arc", getattr(cfg, "sft_arc_weight", 0.09), lambda: _arc_sft_stream(cfg, seed_offset)),
-        ("chat", getattr(cfg, "sft_chat_weight", 0.18), lambda: _chat_sft_stream(cfg, seed_offset)),
+        ("openmath2", getattr(cfg, "sft_openmath2_weight", 0.18), lambda: _openmath2_sft_stream(cfg, seed_offset)),
+        ("metamath", getattr(cfg, "sft_metamath_weight", 0.10), lambda: _metamath_sft_stream(cfg, seed_offset)),
+        ("gsm8k", getattr(cfg, "sft_gsm8k_weight", 0.08), lambda: _gsm8k_sft_stream(cfg, seed_offset)),
+        ("math", getattr(cfg, "sft_math_weight", 0.12), lambda: _math_sft_stream(cfg, seed_offset)),
+        ("openmath", getattr(cfg, "sft_openmath_weight", 0.16), lambda: _openmath_sft_stream(cfg, seed_offset)),
+        ("opencode", getattr(cfg, "sft_opencode_weight", 0.12), lambda: _opencode_sft_stream(cfg, seed_offset)),
+        ("science", getattr(cfg, "sft_science_weight", 0.06), lambda: _science_sft_stream(cfg, seed_offset)),
+        ("sciq", getattr(cfg, "sft_sciq_weight", 0.03), lambda: _sciq_sft_stream(cfg, seed_offset)),
+        ("arc", getattr(cfg, "sft_arc_weight", 0.01), lambda: _arc_sft_stream(cfg, seed_offset)),
+        ("chat", getattr(cfg, "sft_chat_weight", 0.14), lambda: _chat_sft_stream(cfg, seed_offset)),
     ]
     sources = [s for s in sources if s[1] > 0]
     rng = random.Random(cfg.seed + seed_offset)
@@ -500,8 +593,9 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
     if pad_id is None:
         raise ValueError("Tokenizer must define pad_token_id or eos_token_id")
     rng = random.Random(cfg.seed + seed_offset + 991)
-    none_prob = float(getattr(cfg, "sft_none_fraction", 0.15))
-    buf_ids, buf_labels = [], []
+    none_prob = float(getattr(cfg, "sft_none_fraction", 0.10))
+    sort_pool_size = max(cfg.micro_batch_size, cfg.micro_batch_size * 16)
+    pool: list[tuple[list[int], list[int]]] = []
     for question, reasoning, final_body in _sft_example_stream(cfg, seed_offset=seed_offset):
         if isinstance(question, list):
             trimmed = list(question)
@@ -529,13 +623,19 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
             ids, labels = format_sft_example(question, reply, tok, cfg.max_seq_len, effort=effort)
             if len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
                 continue
-        buf_ids.append(ids)
-        buf_labels.append(labels)
-        if len(buf_ids) == cfg.micro_batch_size:
-            yield _pack_sft_batch(buf_ids, buf_labels, pad_id, cfg.max_seq_len)
-            buf_ids, buf_labels = [], []
-    if buf_ids:
-        yield _pack_sft_batch(buf_ids, buf_labels, pad_id, cfg.max_seq_len)
+        pool.append((ids, labels))
+        if len(pool) >= sort_pool_size:
+            pool.sort(key=lambda pair: len(pair[0]))
+            batches = [pool[i : i + cfg.micro_batch_size] for i in range(0, len(pool), cfg.micro_batch_size)]
+            rng.shuffle(batches)
+            for batch in batches:
+                yield _pack_sft_batch([p[0] for p in batch], [p[1] for p in batch], pad_id, cfg.max_seq_len)
+            pool = []
+    if pool:
+        pool.sort(key=lambda pair: len(pair[0]))
+        for i in range(0, len(pool), cfg.micro_batch_size):
+            batch = pool[i : i + cfg.micro_batch_size]
+            yield _pack_sft_batch([p[0] for p in batch], [p[1] for p in batch], pad_id, cfg.max_seq_len)
 
 
 @torch.no_grad()
@@ -620,7 +720,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     torch.manual_seed(cfg.seed)
     sft_cfg = Config(**{**vars(cfg), "use_mtp": False})
     model = Model(sft_cfg).to(device)
-    optimizer = build_adamw(model, lr=cfg.sft_lr, weight_decay=cfg.weight_decay)
+    optimizer = build_adamw(model, lr=cfg.sft_lr, weight_decay=0.0)
     start_step, tokens_seen = 0, 0
     if checkpoint and os.path.exists(checkpoint):
         ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
@@ -796,6 +896,17 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                 if best_metric is None or val_loss < best_metric:
                     best_metric = val_loss
                     save_sft_checkpoint(best_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics=step_metrics)
+        bench_interval = int(getattr(cfg, "sft_bench_interval", 0))
+        if bench_interval > 0 and step >= bench_interval and (step % bench_interval == 0 or step == total_steps):
+            try:
+                from grpo import evaluate_grpo
+                b_acc, b_scores = evaluate_grpo(model, cfg, tok, device)
+                if math.isfinite(b_acc):
+                    parts = [f"val_acc {b_acc:.4f}"] + [f"{k} {v:.4f}" for k, v in sorted(b_scores.items())]
+                    print(f"[sft bench step {step}] " + " | ".join(parts))
+                    step_metrics.update(b_scores)
+            except Exception as exc:
+                print(f"[sft bench step {step}] skipped: {type(exc).__name__}: {exc}")
         if save_interval > 0 and step % save_interval == 0 and step != total_steps:
             metrics = step_metrics or {"train_loss": avg_loss, "train_acc": avg_acc}
             save_sft_checkpoint(latest_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics=metrics)
