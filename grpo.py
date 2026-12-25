@@ -832,26 +832,27 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                             ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
                             tau = tau_pos if adv >= 0.0 else tau_neg
                             pg_tok = -(4.0 / tau) * torch.sigmoid(tau * (ratio - 1.0)) * adv_t
-                            tok_loss_sum = (pg_tok + cfg.grpo_kl_coef * kl_tok).sum()
-                            loss_piece = tok_loss_sum / total_tokens
-                            loss_sum += float(tok_loss_sum.item())
+                            seq_loss = pg_tok.mean() + cfg.grpo_kl_coef * kl_tok.mean()
+                            loss_piece = seq_loss / total_seqs
+                            loss_sum += float(seq_loss.item())
                         elif loss_type == "gspo":
                             seq_ratio = torch.exp((new_logp - old_logp).mean().clamp(min=-20.0, max=20.0))
                             pg_seq = -torch.min(
                                 seq_ratio * adv_t,
                                 torch.clamp(seq_ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv_t,
                             )
-                            loss_piece = pg_seq / total_seqs + (cfg.grpo_kl_coef * kl_tok.sum()) / total_tokens
-                            loss_sum += float(loss_piece.item()) * total_tokens
+                            seq_loss = pg_seq + cfg.grpo_kl_coef * kl_tok.mean()
+                            loss_piece = seq_loss / total_seqs
+                            loss_sum += float(seq_loss.item())
                         else:
                             ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
                             pg_tok = -torch.min(
                                 ratio * adv_t,
                                 torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv_t,
                             )
-                            tok_loss_sum = (pg_tok + cfg.grpo_kl_coef * kl_tok).sum()
-                            loss_piece = tok_loss_sum / total_tokens
-                            loss_sum += float(tok_loss_sum.item())
+                            seq_loss = pg_tok.mean() + cfg.grpo_kl_coef * kl_tok.mean()
+                            loss_piece = seq_loss / total_seqs
+                            loss_sum += float(seq_loss.item())
                         group_loss = group_loss + loss_piece
                 if group_loss.requires_grad:
                     group_loss.backward()
@@ -859,7 +860,7 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             optimizer.step()
         last_completed = step
         avg_reward = reward_sum / max(1, reward_count)
-        avg_loss = loss_sum / max(1, total_tokens)
+        avg_loss = loss_sum / max(1, total_seqs)
         metrics = {"reward": avg_reward, "loss": avg_loss}
         if step == 1 or step % cfg.log_interval == 0 or step == total_steps:
             elapsed = max(time.time() - start, 1e-9)
