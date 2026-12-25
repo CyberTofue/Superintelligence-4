@@ -275,6 +275,19 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
                     resolved_stops.append(cand)
             if resolved_stops:
                 stop_ids = resolved_stops
+            chat_template_str = (
+                "{% for message in messages %}"
+                "{% if message['role'] == 'system' %}{{'<|system|>\n' + message['content'] + '<|end|>\n'}}"
+                "{% elif message['role'] == 'user' %}{{'<|user|>\n' + message['content'] + '<|end|>\n'}}"
+                "{% elif message['role'] == 'assistant' %}"
+                "{% set content = message['content'] %}"
+                "{% if '</think>' in content %}{% set content = content.split('</think>')[-1].lstrip() %}{% endif %}"
+                "{{'<|assistant|>\n' + content + '<|end|>\n'}}"
+                "{% endif %}{% endfor %}"
+                "{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% else %}{{ eos_token }}{% endif %}"
+            )
+            with open(os.path.join(output_dir, "chat_template.jinja"), "w", encoding="utf-8") as cf:
+                cf.write(chat_template_str)
         except Exception as exc:
             print(f"[export] warning: tokenizer save failed: {exc}")
             with open(os.path.join(output_dir, "TOKENIZER.txt"), "w", encoding="utf-8") as f:
@@ -287,7 +300,7 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         config["pad_token_id"] = pad_id
     with open(os.path.join(output_dir, "config.json"), "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
-    gen_config = {"do_sample": True}
+    gen_config = {"do_sample": True, "temperature": 0.6, "top_p": 0.95, "repetition_penalty": 1.05}
     if bos_id is not None:
         gen_config["bos_token_id"] = bos_id
     if stop_ids:

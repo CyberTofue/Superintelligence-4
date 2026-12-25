@@ -78,11 +78,18 @@ _SFT_SMOLTALK2_EVERYDAY_SOURCE = Source(
     "smoltalk_smollm3_everyday_conversations_no_think",
     ("messages",),
 )
-_SFT_SMOLTALK2_EVERYDAY_THINK_SOURCE = Source(
-    "smoltalk2_everyday_think_sft",
+_SFT_SMOLTALK2_SYSTEMCHATS_SOURCE = Source(
+    "smoltalk2_systemchats_sft",
     "HuggingFaceTB/smoltalk2",
     "SFT",
-    "smoltalk_everyday_convs_reasoning_Qwen3_32B_think",
+    "smoltalk_smollm3_systemchats_30k_no_think",
+    ("messages",),
+)
+_SFT_SMOLTALK2_OPENHERMES_SOURCE = Source(
+    "smoltalk2_openhermes_sft",
+    "HuggingFaceTB/smoltalk2",
+    "SFT",
+    "OpenHermes_2.5_no_think",
     ("messages",),
 )
 _SFT_SMOLTALK2_MT_IF_THINK_SOURCE = Source(
@@ -92,6 +99,18 @@ _SFT_SMOLTALK2_MT_IF_THINK_SOURCE = Source(
     "multi_turn_reasoning_if_think",
     ("messages",),
 )
+_GREETING_LEAK_PHRASES = (
+    "okay, the user just said",
+    "acknowledge their greeting",
+    "how can i assist you today",
+    "keep it friendly and open-ended",
+    "keep the tone positive and welcoming",
+)
+
+
+def _has_greeting_leak(text: str) -> bool:
+    low = text.lower()
+    return any(p in low for p in _GREETING_LEAK_PHRASES)
 
 
 def effort_system_prompt(effort: str) -> str:
@@ -356,6 +375,8 @@ def _smoltalk_sft_stream(source: Source, cfg: Config, seed_offset: int = 0):
             msgs = _normalize_chat_messages(ex.get("messages"))
             if msgs is None:
                 continue
+            if any(m["role"] == "assistant" and _has_greeting_leak(m["content"]) for m in msgs):
+                continue
             yielded = True
             yield msgs, "", ""
         if not yielded:
@@ -365,11 +386,12 @@ def _smoltalk_sft_stream(source: Source, cfg: Config, seed_offset: int = 0):
 
 def _chat_sft_stream(cfg: Config, seed_offset: int = 0):
     subsources = [
-        ("nemotron_chat", 0.30, lambda: _nemotron_chat_sft_stream(cfg, seed_offset)),
-        ("smoltalk2_magpie", 0.25, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MAGPIE_SOURCE, cfg, seed_offset + 31)),
-        ("smoltalk2_everyday", 0.15, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_EVERYDAY_SOURCE, cfg, seed_offset + 67)),
-        ("smoltalk2_everyday_think", 0.15, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_EVERYDAY_THINK_SOURCE, cfg, seed_offset + 101)),
-        ("smoltalk2_mt_if_think", 0.15, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MT_IF_THINK_SOURCE, cfg, seed_offset + 149)),
+        ("nemotron_chat", 0.20, lambda: _nemotron_chat_sft_stream(cfg, seed_offset)),
+        ("smoltalk2_magpie", 0.22, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MAGPIE_SOURCE, cfg, seed_offset + 31)),
+        ("smoltalk2_everyday", 0.22, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_EVERYDAY_SOURCE, cfg, seed_offset + 67)),
+        ("smoltalk2_systemchats", 0.12, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_SYSTEMCHATS_SOURCE, cfg, seed_offset + 101)),
+        ("smoltalk2_openhermes", 0.14, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_OPENHERMES_SOURCE, cfg, seed_offset + 127)),
+        ("smoltalk2_mt_if_think", 0.10, lambda: _smoltalk_sft_stream(_SFT_SMOLTALK2_MT_IF_THINK_SOURCE, cfg, seed_offset + 149)),
     ]
     rng = random.Random(cfg.seed + seed_offset + 409)
     iters: list = [None] * len(subsources)
@@ -539,31 +561,33 @@ def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, e
         if extra_sys:
             sys_content = f"{sys_content}\n\n{extra_sys}"
         start_idx = 1
+    body = messages[start_idx:]
+    last_asst = -1
+    for idx, msg in enumerate(body):
+        if msg["role"] == "assistant":
+            last_asst = idx
+    if last_asst < 0:
+        return [], []
     conv: list[dict[str, str]] = [{"role": "system", "content": sys_content}]
-    for msg in messages[start_idx:]:
+    for idx, msg in enumerate(body[: last_asst + 1]):
         role = msg["role"]
         content = msg["content"].strip()
         if role == "assistant":
             reasoning, answer = _split_think_and_answer(content)
-            content = _build_effort_reply(reasoning, answer, effort if reasoning else "none")
+            if idx < last_asst:
+                content = answer
+            else:
+                content = _build_effort_reply(reasoning, answer, effort if reasoning else "none")
         conv.append({"role": role, "content": content})
+    start_text = tok.apply_chat_template(conv[:-1], tokenize=False, add_generation_prompt=True)
     full_text = tok.apply_chat_template(conv, tokenize=False, add_generation_prompt=False)
+    start_ids = tok(start_text, add_special_tokens=False).input_ids
     full_ids = tok(full_text, add_special_tokens=False).input_ids
-    labels = [-100] * len(full_ids)
-    eos_str = tok.eos_token or ""
-    for i, msg in enumerate(conv):
-        if msg["role"] != "assistant":
-            continue
-        start_text = tok.apply_chat_template(conv[:i], tokenize=False, add_generation_prompt=True)
-        end_text = tok.apply_chat_template(conv[: i + 1], tokenize=False, add_generation_prompt=False)
-        if i < len(conv) - 1 and eos_str and end_text.endswith(eos_str):
-            end_text = end_text[: -len(eos_str)]
-        start_ids = tok(start_text, add_special_tokens=False).input_ids
-        end_ids = tok(end_text, add_special_tokens=False).input_ids
-        if len(start_ids) < len(end_ids) <= len(full_ids) and full_ids[: len(start_ids)] == start_ids and full_ids[: len(end_ids)] == end_ids:
-            labels[len(start_ids) : len(end_ids)] = full_ids[len(start_ids) : len(end_ids)]
+    if len(start_ids) >= len(full_ids) or full_ids[: len(start_ids)] != start_ids:
+        target_ids = tok(conv[-1]["content"] + "<|end|>", add_special_tokens=False).input_ids
+        full_ids = start_ids + target_ids
     full_ids = full_ids[:max_seq_len]
-    labels = labels[: len(full_ids)]
+    labels = ([-100] * len(start_ids) + full_ids[len(start_ids) :])[: len(full_ids)]
     return full_ids, labels
 
 
@@ -603,6 +627,8 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
             while trimmed:
                 effort = _classify_messages_effort(trimmed, tok, cfg)
                 if effort is not None:
+                    if effort == "none":
+                        effort = rng.choices(["none", "low", "medium"], weights=[0.50, 0.25, 0.25], k=1)[0]
                     ids, labels = format_sft_messages(trimmed, tok, cfg.max_seq_len, effort=effort)
                     if len(ids) < cfg.max_seq_len:
                         break
