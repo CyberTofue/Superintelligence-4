@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python" />
   <img src="https://img.shields.io/badge/pytorch-2.4%2B-ee4c2c" alt="PyTorch" />
   <img src="https://img.shields.io/badge/params-1.02B-d97706" alt="Params" />
-  <img src="https://img.shields.io/badge/context-16K-0284c7" alt="Context" />
+  <img src="https://img.shields.io/badge/context-128K-0284c7" alt="Context" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-65a30d" alt="License" />
 </p>
 
@@ -26,14 +26,14 @@
 
 ## Architecture
 
-- 1.02B parameter deep-and-thin dense decoder-only transformer (32 layers, d_model 1536, 12Q/4KV 3:1 GQA with head_dim 128, 16384 context)
+- 1.02B parameter deep-and-thin dense decoder-only transformer (32 layers, d_model 1536, 12Q/4KV 3:1 GQA with head_dim 128, 16K pretrain extended to 128K context via YaRN)
 - Manifold-Constrained Hyper-Connections (mHC) expanding the residual highway to 4 parallel streams projected onto the Birkhoff polytope via Sinkhorn-Knopp for stable multi-stream reasoning
 - Sandwich RMSNorm (pre- and post-sublayer), SwiGLU (d_ff 4608), and tied embeddings
-- Dual-base shared RoPE (theta 10k local / 1M global)
+- Dual-base RoPE (theta 10k local / 1M global) with native YaRN NTK-by-parts scaling + attention temperature `mscale` on global layers for 128K context
 - Grouped-query attention with QK normalization, Value Residual connections, and head-specific Gated Attention
 - Hybrid sliding-window (1024) and global attention (every 4th layer, including final layer) with fused intra-document FlexAttention masking
 - Depth-2 Multi-Token Prediction (MTP) auxiliary lookahead heads (`t+2` and `t+3`) during pretraining, cleanly dropped at inference for zero latency overhead
-- Activation checkpointing (`use_reentrant=False`) for memory-efficient 16K context training
+- Activation checkpointing (`use_reentrant=False`) and chunked LM-head cross-entropy for memory-efficient 16K and 128K context training
 - Native KV-cache support for fast generation and RL rollouts
 - Final logit soft-capping (30.0)
 - NorMuon (neuron-wise normalized) with Polar Switch (PS2-55) orthogonalization and Cautious Weight Decay + fused AdamW and a `1-sqrt` WSD schedule
@@ -41,9 +41,10 @@
 
 ## Training Pipeline
 
-1. **Pretraining**: 500B tokens (`1,048,576` tokens/step) across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with depth-2 MTP lookahead, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
-2. **Supervised Fine-Tuning**: multi-source effort-bucketed CoT, multi-turn chat, and native tool-calling distillation (OpenMathInstruct-2, MetaMathQA, GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, SciQ, AI2 ARC, Llama-Nemotron Chat, SmolTalk2, Hermes Reasoning Tool Use, SmolAgents Tool Traces, and APIGen Function Calling) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`, up to 6144 reasoning tokens) and Hermes/Qwen3-style `<tool_call>` / `<tool_response>` function calling with length-sorted microbatching, zero weight decay, per-turn assistant loss masking, held-out validation checkpointing, and live greedy benchmark evals.
-3. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, per-sequence normalized loss, strict accuracy-only dynamic sampling, parallel multi-prompt KV-cached rollouts, effort-budget rewards, verifiable math + strict JSON tool-call rewards, held-out GSM8K/MATH/ARC/Tool + WikiText-103 eval).
+1. **Pretraining**: 500B tokens (`1,048,576` tokens/step) at `16K` context across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with depth-2 MTP lookahead, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
+2. **Long-Context Extension (16K -> 128K)**: 8B tokens at `131,072` context with 8x YaRN scaling on global layers (keeping local sliding-window layers untouched at 10k theta), low learning rate (`4.5e-5`) with `1-sqrt` WSD cooldown, chunked LM-head cross-entropy, and a 60/40 long/short document mixture (`LONGCTX_MIX`) to preserve short-context accuracy.
+3. **Supervised Fine-Tuning**: Adaptive Thinking + multi-source effort-bucketed CoT, multi-turn chat, and native tool-calling distillation (OpenMathInstruct-2, MetaMathQA, GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, SciQ, AI2 ARC, Llama-Nemotron Chat, SmolTalk2, Hermes Reasoning Tool Use, SmolAgents Tool Traces, and APIGen Function Calling) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`, up to 6144 reasoning tokens), adaptive empty `<think></think>` on simple chat, bidirectional topic switches, and Hermes/Qwen3-style `<tool_call>` / `<tool_response>` function calling with length-sorted microbatching, zero weight decay, per-turn assistant loss masking, held-out validation checkpointing, and live greedy benchmark evals.
+4. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, per-sequence normalized loss, strict accuracy-only dynamic sampling, parallel multi-prompt KV-cached rollouts, effort-budget rewards, verifiable math + strict JSON tool-call rewards, held-out GSM8K/MATH/ARC/Tool + WikiText-103 eval).
 
 ## Reasoning Effort Levels
 
