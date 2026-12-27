@@ -3,7 +3,7 @@ import os
 import torch
 
 FORMAT = "reasoning-lm-checkpoint-v1"
-TOKENIZER_NAME = "microsoft/Phi-3-mini-4k-instruct"
+TOKENIZER_NAME = "Qwen/Qwen3-32B"
 STAGES = ("pretrain", "longctx", "sft", "opd", "grpo")
 
 

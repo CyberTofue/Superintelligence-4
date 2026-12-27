@@ -384,7 +384,7 @@ def load_checkpoint(path: str, model: Model, muon: Muon, adam: optim.AdamW, devi
     return int(payload["step"]), int(payload["tokens_seen"])
 
 
-def _chunked_ce_and_acc(raw_model: Model, hidden: torch.Tensor, targets: torch.Tensor, chunk_size: int = 4096) -> tuple[torch.Tensor, int, int]:
+def _chunked_ce_and_acc(raw_model: Model, hidden: torch.Tensor, targets: torch.Tensor, chunk_size: int = 2048) -> tuple[torch.Tensor, int, int]:
     B, T, D = hidden.shape
     flat_h = hidden.reshape(B * T, D)
     flat_t = targets.reshape(B * T)

@@ -334,13 +334,15 @@ def _sample_group(model: Model, tok, prompt_ids: list[int], group_size: int, max
         return [[] for _ in range(G)]
     max_new = max(1, min(max_new_tokens, model.cfg.max_seq_len - len(prompt_ids)))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    end_id = tok.convert_tokens_to_ids("<|end|>") if hasattr(tok, "convert_tokens_to_ids") else None
+    stop_ids = set()
     unk_id = getattr(tok, "unk_token_id", None)
-    stop_ids = {
-        int(cand)
-        for cand in (tok.eos_token_id, end_id)
-        if isinstance(cand, int) and cand >= 0 and cand != unk_id
-    }
+    cands = [tok.eos_token_id]
+    if hasattr(tok, "convert_tokens_to_ids"):
+        for marker in ("<|im_end|>", "<|endoftext|>", "<|end|>"):
+            cands.append(tok.convert_tokens_to_ids(marker))
+    for cand in cands:
+        if isinstance(cand, int) and cand >= 0 and cand != unk_id:
+            stop_ids.add(int(cand))
     x = torch.tensor([prompt_ids], dtype=torch.long, device=device).expand(G, -1).contiguous()
     completions: list[list[int]] = [[] for _ in range(G)]
     finished = [False] * G
@@ -392,13 +394,15 @@ def _sample_multi_prompts(
     L_max = max(len(p) for p in valid_prompts)
     max_new = max(1, min(max_new_tokens, model.cfg.max_seq_len - L_max))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    end_id = tok.convert_tokens_to_ids("<|end|>") if hasattr(tok, "convert_tokens_to_ids") else None
+    stop_ids = set()
     unk_id = getattr(tok, "unk_token_id", None)
-    stop_ids = {
-        int(cand)
-        for cand in (tok.eos_token_id, end_id)
-        if isinstance(cand, int) and cand >= 0 and cand != unk_id
-    }
+    cands = [tok.eos_token_id]
+    if hasattr(tok, "convert_tokens_to_ids"):
+        for marker in ("<|im_end|>", "<|endoftext|>", "<|end|>"):
+            cands.append(tok.convert_tokens_to_ids(marker))
+    for cand in cands:
+        if isinstance(cand, int) and cand >= 0 and cand != unk_id:
+            stop_ids.add(int(cand))
     first_logits_list = []
     prefill_kvs = []
     for p in valid_prompts:

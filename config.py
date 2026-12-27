@@ -4,7 +4,7 @@ from dataclasses import dataclass
 @dataclass
 class Config:
 
-    vocab_size: int = 32064
+    vocab_size: int = 151936
     d_model: int = 1536
     n_layers: int = 32
     n_heads: int = 12

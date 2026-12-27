@@ -493,9 +493,10 @@ class ShardLoader(torch.utils.data.IterableDataset):
             my_files = all_files
         rng = random.Random(self.cfg.seed + self.seed_offset)
         rng.shuffle(my_files)
+        shard_dtype = np.uint32 if int(getattr(self.cfg, "vocab_size", 32064)) > 65535 else np.uint16
         stride = bs * p1_seq
         for path in my_files:
-            arr = np.memmap(path, dtype=np.uint16, mode="r")
+            arr = np.memmap(path, dtype=shard_dtype, mode="r")
             n_batches = (len(arr) - 1) // stride
             if n_batches <= 0:
                 continue

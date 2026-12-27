@@ -9,13 +9,13 @@
 <h1 align="center">Superintelligence 4</h1>
 
 <p align="center">
-  1.02B flagship SOTA frontier reasoning language model.
+  1.20B flagship SOTA frontier reasoning language model.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python" />
   <img src="https://img.shields.io/badge/pytorch-2.4%2B-ee4c2c" alt="PyTorch" />
-  <img src="https://img.shields.io/badge/params-1.02B-d97706" alt="Params" />
+  <img src="https://img.shields.io/badge/params-1.20B-d97706" alt="Params" />
   <img src="https://img.shields.io/badge/tokens-1T-7c3aed" alt="Tokens" />
   <img src="https://img.shields.io/badge/context-128K-0284c7" alt="Context" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-65a30d" alt="License" />
@@ -27,7 +27,7 @@
 
 ## Architecture
 
-- 1.02B inference parameter (1.07B with depth-2 pretraining MTP heads) deep-and-thin dense decoder-only transformer (32 layers, d_model 1536, 12Q/4KV 3:1 GQA with head_dim 128, 16K pretrain extended to 128K context via YaRN)
+- 1.20B inference parameter (1.25B with depth-2 pretraining MTP heads; 966M non-embedding parameters) deep-and-thin dense decoder-only transformer (32 layers, d_model 1536, 12Q/4KV 3:1 GQA with head_dim 128, Qwen3 151,936 vocab with native `<think>` / `<tool_call>` / `<tool_response>` tokens, 16K pretrain extended to 128K context via YaRN)
 - Manifold-Constrained Hyper-Connections (mHC) expanding the residual highway to 4 parallel streams projected onto the Birkhoff polytope via Sinkhorn-Knopp for stable multi-stream reasoning
 - Sandwich RMSNorm (pre- and post-sublayer), SwiGLU (d_ff 4608), and tied embeddings
 - Dual-base RoPE (theta 10k local / 1M global) with native YaRN NTK-by-parts scaling + attention temperature `mscale` on global layers for 128K context
@@ -45,7 +45,7 @@
 1. **Pretraining**: 1T tokens (`1,048,576` tokens/step) at `16K` context across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with depth-2 MTP lookahead, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
 2. **Long-Context Extension (16K -> 128K)**: 15B tokens at `131,072` context with 8x YaRN scaling on global layers (keeping local sliding-window layers untouched at 10k theta), low learning rate (`4.5e-5`) with `1-sqrt` WSD cooldown, chunked LM-head cross-entropy, and a 60/40 long/short document mixture (`LONGCTX_MIX`) to preserve short-context accuracy.
 3. **Supervised Fine-Tuning**: Adaptive Thinking + multi-source effort-bucketed CoT, multi-turn chat, and native tool-calling distillation (OpenMathInstruct-2, MetaMathQA, GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, SciQ, AI2 ARC, Llama-Nemotron Chat, SmolTalk2, Hermes Reasoning Tool Use, SmolAgents Tool Traces, and APIGen Function Calling) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`, up to 6144 reasoning tokens), adaptive empty `<think></think>` on simple chat, bidirectional topic switches, and Hermes/Qwen3-style `<tool_call>` / `<tool_response>` function calling with length-sorted microbatching, zero weight decay, per-turn assistant loss masking, held-out validation checkpointing, and live greedy benchmark evals.
-4. **On-Policy Distillation**: enabled by default with Apache-2.0 `Qwen/Qwen3-32B` (`opd_teacher_model` in `config.py`; fits on 1x B200/H200 or multi-GPU H100 via `device_map="auto"`; set to `"Qwen/Qwen3-14B"` on single 80 GB GPUs or `None` on low-VRAM GPUs). Runs reverse-KL on-policy distillation (`opd.py`) over student KV-cached rollouts scored by the teacher in batched no-grad prefill mode (dense token-level reverse-KL with truncated advantages and special-token masking for same-tokenizer teachers, or length-normalized group-centered sequence reverse-KL for cross-tokenizer teachers).
+4. **On-Policy Distillation**: enabled by default with Apache-2.0 `Qwen/Qwen3-32B` (`opd_teacher_model` in `config.py`; fits on 1x B200/H200 or multi-GPU H100 via `device_map="auto"`; set to `"Qwen/Qwen3-14B"` on single 80 GB GPUs or `None` on low-VRAM GPUs). Because student and teacher share the exact `Qwen3` tokenizer (`151,936` vocab), `opd.py` runs **dense token-level reverse-KL distillation** across every reasoning and tool-calling token (with automatic fallback to cross-tokenizer sequence-level reverse-KL if a different teacher family is chosen).
 5. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, per-sequence normalized loss, strict accuracy-only dynamic sampling, parallel multi-prompt KV-cached rollouts, effort-budget rewards, verifiable math + strict JSON tool-call rewards, disjoint train-tail GSM8K/MATH/ARC/Tool + WikiText-103 validation keeping official `test` splits untouched).
 
 ## Reasoning Effort Levels
@@ -73,7 +73,7 @@ Serve via vLLM with full `/v1/responses` reasoning + tool-calling support:
 ```bash
 vllm serve <exported-model-dir> \
   --trust-remote-code \
-  --reasoning-parser deepseek_r1 \
+  --reasoning-parser qwen3 \
   --enable-auto-tool-choice \
   --tool-call-parser hermes
 ```
@@ -86,7 +86,7 @@ Pass OpenAI-style `tools=[...]` and `reasoning={"effort": "medium"}` directly to
 |---|---|
 | `main.py` | Entry point and automatic stage orchestration |
 | `config.py` | Model, optimizer, and training configuration |
-| `tokenizer.py` | Phi-3 tokenizer loader with local `data/` caching |
+| `tokenizer.py` | Qwen3 151K tokenizer + unified ChatML Responses/Chat-Completions template loader |
 | `data.py` | Streaming data mixture, local caching, and validation loader |
 | `model.py` | Transformer architecture with mHC, Gated Attention, and depth-2 MTP |
 | `train.py` | Pretraining, NorMuon Polar Switch + CWD, `1-sqrt` WSD, DDP, evaluation, and sampling |

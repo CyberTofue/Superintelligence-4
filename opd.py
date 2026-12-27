@@ -36,7 +36,7 @@ def _special_token_id_set(tok) -> set[int]:
         val = getattr(tok, attr, None)
         if isinstance(val, int) and val >= 0:
             ids.add(val)
-    for marker in ("<|end|>", "<|endoftext|>", "<think>", "</think>"):
+    for marker in ("<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|end|>"):
         try:
             cid = tok.convert_tokens_to_ids(marker)
             if isinstance(cid, int) and cid >= 0 and cid != getattr(tok, "unk_token_id", -1):

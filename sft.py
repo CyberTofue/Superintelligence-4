@@ -678,8 +678,8 @@ def _procedural_chat_sft_stream(cfg: Config, seed_offset: int = 0):
     identities = [
         ("what is your name", "I'm Superintelligence 4."),
         ("What is your name?", "My name is Superintelligence 4."),
-        ("who are you", "I'm Superintelligence 4, a 1.02B-parameter reasoning model."),
-        ("what model are you", "Superintelligence 4 (1.02B parameters)."),
+        ("who are you", "I'm Superintelligence 4, a 1.20B-parameter reasoning model."),
+        ("what model are you", "Superintelligence 4 (1.20B parameters)."),
     ]
     while True:
         kind = rng.choices(["greet", "identity", "power_chain", "percent", "rate", "linear"], weights=[0.06, 0.04, 0.30, 0.22, 0.19, 0.19], k=1)[0]
@@ -929,7 +929,7 @@ def _procedural_tool_sft_stream(cfg: Config, seed_offset: int = 0):
     tickers = [("AAPL", "Apple", 214.5), ("NVDA", "NVIDIA", 138.2), ("MSFT", "Microsoft", 442.8), ("GOOGL", "Alphabet", 189.4)]
     no_tool_qa = [
         ("hi", "Hi! How can I help you today?"),
-        ("What is your name?", "I'm Superintelligence 4, a 1.02B-parameter reasoning language model."),
+        ("What is your name?", "I'm Superintelligence 4, a 1.20B-parameter reasoning language model."),
         ("What is the capital of France?", "The capital of France is Paris."),
         ("Explain what a binary search tree is in one sentence.", "A binary search tree is a tree data structure where each node's left subtree holds smaller keys and its right subtree holds larger keys."),
     ]
@@ -1153,7 +1153,8 @@ def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, e
     start_ids = tok(start_text, add_special_tokens=False).input_ids
     full_ids = tok(full_text, add_special_tokens=False).input_ids
     if len(start_ids) >= len(full_ids) or full_ids[: len(start_ids)] != start_ids:
-        target_ids = tok(conv[-1]["content"] + "<|end|>", add_special_tokens=False).input_ids
+        end_tok = getattr(tok, "eos_token", None) or "<|im_end|>"
+        target_ids = tok(conv[-1]["content"] + end_tok, add_special_tokens=False).input_ids
         full_ids = start_ids + target_ids
     full_ids = full_ids[:max_seq_len]
     labels = ([-100] * len(start_ids) + full_ids[len(start_ids) :])[: len(full_ids)]
