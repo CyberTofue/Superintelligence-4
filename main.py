@@ -62,11 +62,15 @@ def main():
         dist.barrier()
 
     pre_sft_stage = "longctx" if getattr(cfg, "longctx_enabled", True) else "pretrain"
-    if is_main and stage_complete(cfg, pre_sft_stage) and not stage_complete(cfg, "sft"):
-        print("Stage: sft")
+    if stage_complete(cfg, pre_sft_stage) and not stage_complete(cfg, "sft"):
+        if is_main:
+            print("Stage: sft")
         latest_sft, _, _ = stage_paths(cfg, "sft")
         checkpoint = latest_sft if os.path.exists(latest_sft) else stage_handoff_path(cfg, pre_sft_stage)
         train_sft(cfg, tokenizer, device, checkpoint=checkpoint)
+
+    if is_ddp:
+        dist.barrier()
 
     opd_active = bool(getattr(cfg, "opd_teacher_model", None))
     if is_main and opd_active and stage_complete(cfg, "sft") and not stage_complete(cfg, "opd"):

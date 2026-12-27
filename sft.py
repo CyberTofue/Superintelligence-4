@@ -1,4 +1,5 @@
 import ast
+import contextlib
 import json
 import math
 import os
@@ -6,13 +7,15 @@ import random
 import re
 import time
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
 from datasets import load_dataset
 from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from data import Source, _as_text, stream_source
 from model import Model, _HAS_FLEX_ATTENTION, build_flex_masks
-from train import _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
+from train import _dist_info, _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
 
 EFFORT_LEVELS = ("none", "low", "medium", "high")
 _SFT_MATH_CONFIGS = (
@@ -425,10 +428,20 @@ def _build_effort_reply(reasoning: str, final_body: str, effort: str) -> str:
     return f"<think>\n{reasoning}\n</think>\n\n{final_body}"
 
 
+def _sft_split_train_val(ds, reserve: int, *, take_val: bool):
+    n = len(ds)
+    k = min(max(1, int(reserve)), max(1, n // 10)) if n > 1 else 0
+    if k <= 0:
+        return ds if not take_val else (ds[:0] if isinstance(ds, list) else ds.select([]))
+    idx = range(n - k, n) if take_val else range(0, n - k)
+    return [ds[i] for i in idx] if isinstance(ds, list) else ds.select(idx)
+
+
 def _gsm8k_sft_stream(cfg: Config, seed_offset: int = 0):
     cache_dir = os.path.join(cfg.data_dir, "datasets")
     os.makedirs(cache_dir, exist_ok=True)
     base_ds = load_dataset("openai/gsm8k", name="main", split="train", cache_dir=cache_dir)
+    base_ds = _sft_split_train_val(base_ds, 128, take_val=False)
     epoch = 0
     while True:
         for ex in base_ds.shuffle(seed=cfg.seed + seed_offset + epoch):
@@ -1189,7 +1202,8 @@ def evaluate_sft(model: Model, cfg: Config, tok, device: torch.device) -> tuple[
     try:
         cache_dir = os.path.join(cfg.data_dir, "datasets")
         os.makedirs(cache_dir, exist_ok=True)
-        ds = load_dataset("openai/gsm8k", name="main", split="test", cache_dir=cache_dir)
+        ds = load_dataset("openai/gsm8k", name="main", split="train", cache_dir=cache_dir)
+        ds = _sft_split_train_val(ds, 128, take_val=True)
     except Exception as exc:
         print(f"[sft] eval skipped: {type(exc).__name__}: {exc}")
         return float("nan"), float("nan")
@@ -1256,8 +1270,19 @@ def save_sft_checkpoint(path: str, step: int, tokens_seen: int, model: Model, op
 
 
 def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: str | None = None) -> Model:
+    rank, world, local_rank, is_ddp = _dist_info()
+    is_main = rank == 0
     if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            if is_ddp:
+                torch.cuda.set_device(local_rank)
+                device = torch.device(f"cuda:{local_rank}")
+            else:
+                device = torch.device("cuda")
+        else:
+            device = torch.device("cpu")
+    elif is_ddp and device.type == "cuda":
+        torch.cuda.set_device(local_rank)
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.seed)
@@ -1268,15 +1293,15 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
             if ckpt["config"].get(k) is not None:
                 sft_overrides[k] = ckpt["config"][k]
     sft_cfg = Config(**{**vars(cfg), **sft_overrides})
-    model = Model(sft_cfg).to(device)
-    optimizer = build_adamw(model, lr=cfg.sft_lr, weight_decay=0.0)
+    raw_model = Model(sft_cfg).to(device)
+    optimizer = build_adamw(raw_model, lr=cfg.sft_lr, weight_decay=0.0)
     start_step, tokens_seen = 0, 0
     if ckpt is not None:
         if isinstance(ckpt, dict) and "model" in ckpt:
             clean = {k: v for k, v in _strip_compile_prefix(ckpt["model"]).items() if not k.startswith("mtp.")}
-            model.load_state_dict(clean)
-            if getattr(model.cfg, "tie_embeddings", True):
-                model.lm_head.weight = model.tok_emb.weight
+            raw_model.load_state_dict(clean)
+            if getattr(raw_model.cfg, "tie_embeddings", True):
+                raw_model.lm_head.weight = raw_model.tok_emb.weight
             if ckpt.get("stage") == "sft" and "optimizer" in ckpt:
                 optimizer.load_state_dict(ckpt["optimizer"])
                 start_step = int(ckpt.get("step", 0))
@@ -1290,51 +1315,68 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                     elif cuda_states:
                         torch.cuda.set_rng_state(cuda_states[0])
         else:
-            load_model_checkpoint(checkpoint, model, device)
+            load_model_checkpoint(checkpoint, raw_model, device)
+    if is_ddp:
+        torch.manual_seed(cfg.seed + rank)
     cfg = sft_cfg
     start_tokens = tokens_seen
     total_steps = max(1, cfg.sft_steps)
+    grad_accum = max(1, cfg.grad_accum_steps // world) if is_ddp else cfg.grad_accum_steps
     warmup_steps = min(cfg.sft_warmup_steps, total_steps)
     min_ratio = cfg.sft_min_lr / cfg.sft_lr if cfg.sft_lr > 0 else 1.0
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     eval_interval = getattr(cfg, "sft_eval_interval", 50)
     save_interval = getattr(cfg, "sft_save_interval", 0)
     latest_path, best_path, _ = stage_paths(cfg, "sft")
-    status = read_status(cfg, "sft")
+    status = read_status(cfg, "sft") if is_main else {}
     best_metric = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
     latest_metric = status.get("latest_metric") if isinstance(status.get("latest_metric"), (int, float)) else None
     metric_name = status.get("metric_name")
     best_bench = best_metric if metric_name == "bench_acc" else None
     best_val_loss = best_metric if metric_name == "val_loss" else None
     if start_step >= total_steps:
-        save_status(cfg, "sft", complete=True, step=start_step, metric_name=metric_name or "val_loss", latest_metric=latest_metric, best_metric=best_metric)
-        return model
-    loader = iter(_sft_batches(cfg, tok, seed_offset=start_step))
+        if is_main:
+            save_status(cfg, "sft", complete=True, step=start_step, metric_name=metric_name or "val_loss", latest_metric=latest_metric, best_metric=best_metric)
+        return raw_model
+    loader = iter(_sft_batches(cfg, tok, seed_offset=start_step + rank * 100_003))
     use_compile = bool(getattr(cfg, "compile_model", True)) and device.type == "cuda"
+    train_model = raw_model
+    if use_compile:
+        try:
+            train_model = torch.compile(raw_model)
+        except Exception as exc:
+            if is_main:
+                print(f"[sft] torch.compile skipped: {type(exc).__name__}: {exc}")
+            train_model = raw_model
+            use_compile = False
+    if is_ddp:
+        ddp_kwargs = {"device_ids": [local_rank]} if device.type == "cuda" else {}
+        train_model = DDP(train_model, **ddp_kwargs)
     use_flex = use_compile and _HAS_FLEX_ATTENTION
-    train_model = torch.compile(model) if use_compile else model
     flex_cache: dict[int, tuple | None] = {}
     if device.type == "cuda":
         torch.cuda.empty_cache()
     train_model.train()
     start = time.time()
 
-    def _run_sft_micro(m, xb_in: torch.Tensor, yb_in: torch.Tensor, b_masks, accum_steps: int) -> tuple[float, int, int]:
+    def _run_sft_micro(m, xb_in: torch.Tensor, yb_in: torch.Tensor, b_masks, accum_steps: int, sync_final: bool) -> tuple[float, int, int]:
         chunk_size = xb_in.shape[0]
         if b_masks is None and cfg.sliding_window > 0 and xb_in.shape[1] > cfg.sliding_window and chunk_size > 4:
             chunk_size = 4
         if chunk_size >= xb_in.shape[0]:
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                logits = m(xb_in, block_masks=b_masks) if b_masks is not None else m(xb_in)
-                shift_logits = logits[:, :-1, :]
-                shift_labels = yb_in[:, 1:]
-                raw_loss = F.cross_entropy(
-                    shift_logits.reshape(-1, shift_logits.size(-1)),
-                    shift_labels.reshape(-1),
-                    ignore_index=-100,
-                )
-                loss = raw_loss / accum_steps
-            loss.backward()
+            sync_ctx = m.no_sync() if (is_ddp and not sync_final) else contextlib.nullcontext()
+            with sync_ctx:
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    logits = m(xb_in, block_masks=b_masks) if b_masks is not None else m(xb_in)
+                    shift_logits = logits[:, :-1, :]
+                    shift_labels = yb_in[:, 1:]
+                    raw_loss = F.cross_entropy(
+                        shift_logits.reshape(-1, shift_logits.size(-1)),
+                        shift_labels.reshape(-1),
+                        ignore_index=-100,
+                    )
+                    loss = raw_loss / accum_steps
+                loss.backward()
             with torch.no_grad():
                 mask = shift_labels != -100
                 loss_val = raw_loss.item()
@@ -1350,18 +1392,21 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
         for c0 in range(0, xb_in.shape[0], chunk_size):
             cx = xb_in[c0 : c0 + chunk_size]
             cy = yb_in[c0 : c0 + chunk_size]
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                logits = m(cx)
-                shift_logits = logits[:, :-1, :]
-                shift_labels = cy[:, 1:]
-                chunk_sum = F.cross_entropy(
-                    shift_logits.reshape(-1, shift_logits.size(-1)),
-                    shift_labels.reshape(-1),
-                    ignore_index=-100,
-                    reduction="sum",
-                )
-                loss = chunk_sum / (total_valid * accum_steps)
-            loss.backward()
+            is_last_chunk = (c0 + chunk_size) >= xb_in.shape[0]
+            sync_ctx = m.no_sync() if (is_ddp and not (sync_final and is_last_chunk)) else contextlib.nullcontext()
+            with sync_ctx:
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    logits = m(cx)
+                    shift_logits = logits[:, :-1, :]
+                    shift_labels = cy[:, 1:]
+                    chunk_sum = F.cross_entropy(
+                        shift_logits.reshape(-1, shift_logits.size(-1)),
+                        shift_labels.reshape(-1),
+                        ignore_index=-100,
+                        reduction="sum",
+                    )
+                    loss = chunk_sum / (total_valid * accum_steps)
+                loss.backward()
             with torch.no_grad():
                 mask = shift_labels != -100
                 sum_loss += chunk_sum.item()
@@ -1378,11 +1423,11 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
         step_correct = 0
         step_tokens = 0
         micro_done = 0
-        for _ in range(cfg.grad_accum_steps):
+        for micro_idx in range(grad_accum):
             try:
                 xb, yb = next(loader)
             except StopIteration:
-                loader = iter(_sft_batches(cfg, tok, seed_offset=step))
+                loader = iter(_sft_batches(cfg, tok, seed_offset=step + rank * 100_003))
                 try:
                     xb, yb = next(loader)
                 except StopIteration:
@@ -1396,24 +1441,27 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                     try:
                         flex_cache[seq_len] = build_flex_masks(xb, cfg)
                     except Exception as exc:
-                        print(f"[sft] flex_attention disabled: {type(exc).__name__}: {exc}")
+                        if is_main:
+                            print(f"[sft] flex_attention disabled: {type(exc).__name__}: {exc}")
                         use_flex = False
                         flex_cache.clear()
                 if use_flex:
                     block_masks = flex_cache.get(seq_len)
+            sync_final = (not is_ddp) or (micro_idx == grad_accum - 1)
             try:
-                m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, block_masks, cfg.grad_accum_steps)
+                m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, block_masks, grad_accum, sync_final)
             except Exception as exc:
                 if use_compile:
-                    print(f"[sft] compiled step failed ({type(exc).__name__}: {exc}), falling back to eager")
+                    if is_main:
+                        print(f"[sft] compiled step failed ({type(exc).__name__}: {exc}), falling back to eager")
                     use_compile = False
                     use_flex = False
                     flex_cache.clear()
-                    train_model = model
+                    train_model = DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None) if is_ddp else raw_model
                     optimizer.zero_grad(set_to_none=True)
                     if device.type == "cuda":
                         torch.cuda.empty_cache()
-                    m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, None, cfg.grad_accum_steps)
+                    m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, None, grad_accum, sync_final)
                 else:
                     raise
             step_loss += m_loss
@@ -1422,17 +1470,23 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
             micro_done += 1
         if micro_done == 0:
             break
-        if micro_done < cfg.grad_accum_steps:
-            scale = cfg.grad_accum_steps / micro_done
-            for p in model.parameters():
+        if micro_done < grad_accum:
+            scale = grad_accum / micro_done
+            for p in raw_model.parameters():
                 if p.grad is not None:
                     p.grad.mul_(scale)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip)
         optimizer.step()
-        tokens_seen += step_tokens
-        avg_loss = step_loss / micro_done
-        avg_acc = step_correct / max(1, step_tokens)
-        if step == 1 or step % cfg.log_interval == 0 or step == total_steps:
+        if is_ddp:
+            stats = torch.tensor([step_loss, float(step_correct), float(step_tokens), float(micro_done)], device=device, dtype=torch.float64)
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+            g_loss, g_correct, g_tokens, g_micro = float(stats[0].item()), int(stats[1].item()), int(stats[2].item()), max(1, int(stats[3].item()))
+        else:
+            g_loss, g_correct, g_tokens, g_micro = step_loss, step_correct, step_tokens, micro_done
+        tokens_seen += g_tokens
+        avg_loss = g_loss / g_micro
+        avg_acc = g_correct / max(1, g_tokens)
+        if is_main and (step == 1 or step % cfg.log_interval == 0 or step == total_steps):
             elapsed = max(time.time() - start, 1e-9)
             print(
                 f"sft step {step}/{total_steps} | tokens {tokens_seen} | "
@@ -1440,8 +1494,12 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                 f"lr {optimizer.param_groups[0]['lr']:.2e} | {(tokens_seen - start_tokens) / elapsed:.0f} tok/s"
             )
         step_metrics = {}
-        if eval_interval > 0 and (step % eval_interval == 0 or step == total_steps):
-            val_loss, val_acc = evaluate_sft(model, cfg, tok, device)
+        need_eval = eval_interval > 0 and (step % eval_interval == 0 or step == total_steps)
+        bench_interval = int(getattr(cfg, "sft_bench_interval", 0))
+        need_bench = bench_interval > 0 and step >= bench_interval and (step % bench_interval == 0 or step == total_steps)
+        need_save = (save_interval > 0 and step % save_interval == 0 and step != total_steps) or step == total_steps
+        if is_main and need_eval:
+            val_loss, val_acc = evaluate_sft(raw_model, cfg, tok, device)
             if math.isfinite(val_loss):
                 ppl = math.exp(min(val_loss, 20.0))
                 print(f"[sft eval step {step}] val_loss {val_loss:.4f} | ppl {ppl:.2f} | val_acc {val_acc:.4f}")
@@ -1452,12 +1510,11 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                     if best_val_loss is None or val_loss < best_val_loss:
                         best_val_loss = val_loss
                         best_metric = val_loss
-                        save_sft_checkpoint(best_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics=step_metrics)
-        bench_interval = int(getattr(cfg, "sft_bench_interval", 0))
-        if bench_interval > 0 and step >= bench_interval and (step % bench_interval == 0 or step == total_steps):
+                        save_sft_checkpoint(best_path, step, tokens_seen, raw_model, optimizer, cfg, complete=False, metrics=step_metrics)
+        if is_main and need_bench:
             try:
                 from grpo import evaluate_grpo
-                b_acc, b_scores = evaluate_grpo(model, cfg, tok, device)
+                b_acc, b_scores = evaluate_grpo(raw_model, cfg, tok, device)
                 if math.isfinite(b_acc):
                     parts = [f"val_acc {b_acc:.4f}"] + [f"{k} {v:.4f}" for k, v in sorted(b_scores.items())]
                     print(f"[sft bench step {step}] " + " | ".join(parts))
@@ -1468,25 +1525,27 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                     if best_bench is None or b_acc >= best_bench:
                         best_bench = b_acc
                         best_metric = b_acc
-                        save_sft_checkpoint(best_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics=step_metrics)
+                        save_sft_checkpoint(best_path, step, tokens_seen, raw_model, optimizer, cfg, complete=False, metrics=step_metrics)
             except Exception as exc:
                 print(f"[sft bench step {step}] skipped: {type(exc).__name__}: {exc}")
-        if save_interval > 0 and step % save_interval == 0 and step != total_steps:
+        if is_main and save_interval > 0 and step % save_interval == 0 and step != total_steps:
             metrics = step_metrics or {"train_loss": avg_loss, "train_acc": avg_acc}
-            save_sft_checkpoint(latest_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics=metrics)
+            save_sft_checkpoint(latest_path, step, tokens_seen, raw_model, optimizer, cfg, complete=False, metrics=metrics)
             save_status(cfg, "sft", complete=False, step=step, metric_name=metric_name or "train_loss", latest_metric=latest_metric if latest_metric is not None else avg_loss, best_metric=best_metric)
-        if step == total_steps:
+        if is_main and step == total_steps:
             if best_metric is None:
                 metric_name = "train_loss"
                 latest_metric = avg_loss
                 best_metric = avg_loss
-                save_sft_checkpoint(best_path, step, tokens_seen, model, optimizer, cfg, complete=False, metrics={"train_loss": avg_loss, "train_acc": avg_acc})
+                save_sft_checkpoint(best_path, step, tokens_seen, raw_model, optimizer, cfg, complete=False, metrics={"train_loss": avg_loss, "train_acc": avg_acc})
             elif latest_metric is None:
                 latest_metric = avg_loss
             metrics = step_metrics or {"train_loss": avg_loss, "train_acc": avg_acc}
-            save_sft_checkpoint(latest_path, step, tokens_seen, model, optimizer, cfg, complete=True, metrics=metrics)
+            save_sft_checkpoint(latest_path, step, tokens_seen, raw_model, optimizer, cfg, complete=True, metrics=metrics)
             save_status(cfg, "sft", complete=True, step=step, metric_name=metric_name or "train_loss", latest_metric=latest_metric, best_metric=best_metric)
-    return model
+        if is_ddp and (need_eval or need_bench or need_save):
+            dist.barrier()
+    return raw_model
 
 
 if __name__ == "__main__":
@@ -1502,3 +1561,5 @@ if __name__ == "__main__":
         handoff = lc_handoff if (getattr(cfg, "longctx_enabled", True) and os.path.exists(lc_handoff)) else pt_handoff
         checkpoint = latest_sft if os.path.exists(latest_sft) else (handoff if os.path.exists(handoff) else cfg.resume_path)
     train_sft(cfg, load_tokenizer(max_vocab=cfg.vocab_size, data_dir=cfg.data_dir), checkpoint=checkpoint)
+    if dist.is_initialized():
+        dist.destroy_process_group()

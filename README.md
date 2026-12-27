@@ -38,7 +38,7 @@
 - Native KV-cache support for fast generation and RL rollouts
 - Final logit soft-capping (30.0)
 - NorMuon (neuron-wise normalized) with Polar Switch (PS2-55) orthogonalization and Cautious Weight Decay + fused AdamW and a `1-sqrt` WSD schedule
-- Native single-GPU and multi-GPU DDP (`torchrun`) pretraining support
+- Native single-GPU and multi-GPU / multi-node DDP (`torchrun`) support for pretraining, long-context extension, and SFT
 
 ## Training Pipeline
 
@@ -71,7 +71,7 @@ Superintelligence 4 supports native function calling using the standard Hermes/Q
 | `data.py` | Streaming data mixture, local caching, and validation loader |
 | `model.py` | Transformer architecture with mHC, Gated Attention, and depth-2 MTP |
 | `train.py` | Pretraining, NorMuon Polar Switch + CWD, `1-sqrt` WSD, DDP, evaluation, and sampling |
-| `sft.py` | Adaptive Thinking effort-bucketed CoT, multi-turn chat, and tool-calling SFT |
+| `sft.py` | Single-GPU / DDP Adaptive Thinking effort-bucketed CoT, multi-turn chat, and tool-calling SFT |
 | `opd.py` | Reverse-KL on-policy distillation (token-level & cross-tokenizer sequence-level) |
 | `grpo.py` | Budget-aware SAPO + Dr. GRPO + DAPO math and tool-calling RL |
 | `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
