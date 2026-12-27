@@ -81,7 +81,7 @@ def _teacher_token_logprobs_aligned(
         logits = out.logits if hasattr(out, "logits") else out
     comp_logits = logits[:, prompt_len - 1 : prompt_len - 1 + max_comp, :].float()
     log_probs = F.log_softmax(comp_logits, dim=-1)
-    targets = seq[:, prompt_len : prompt_len + max_comp]
+    targets = seq[:, prompt_len : prompt_len + max_comp].to(comp_logits.device)
     gathered = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
     results: list[torch.Tensor] = []
     for i, comp in enumerate(comp_list):
@@ -129,7 +129,7 @@ def _teacher_seq_mean_logprobs_cross(
             logits = out.logits if hasattr(out, "logits") else out
         c_logits = logits[0, c_start - 1 : c_start - 1 + c_len, :].float()
         lps = F.log_softmax(c_logits, dim=-1)
-        tgt = seq[0, c_start : c_start + c_len]
+        tgt = seq[0, c_start : c_start + c_len].to(c_logits.device)
         mean_lp = float(lps.gather(-1, tgt.unsqueeze(-1)).squeeze(-1).mean().item())
         scores.append(mean_lp)
     return scores
