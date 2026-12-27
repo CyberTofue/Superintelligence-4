@@ -199,10 +199,20 @@ def _score_completion(
     return 0.0, False
 
 
+def _split_train_val(ds, reserve: int, *, take_val: bool):
+    n = len(ds)
+    k = min(max(1, int(reserve)), max(1, n // 10)) if n > 1 else 0
+    if k <= 0:
+        return ds if not take_val else (ds[:0] if isinstance(ds, list) else ds.select([]))
+    idx = range(n - k, n) if take_val else range(0, n - k)
+    return [ds[i] for i in idx] if isinstance(ds, list) else ds.select(idx)
+
+
 def _gsm8k_prompts(cfg: Config, seed_offset: int = 0):
     cache_dir = os.path.join(cfg.data_dir, "datasets")
     os.makedirs(cache_dir, exist_ok=True)
     ds = load_dataset("openai/gsm8k", name="main", split="train", cache_dir=cache_dir)
+    ds = _split_train_val(ds, max(128, int(getattr(cfg, "grpo_eval_samples", 64))), take_val=False)
     ds = ds.shuffle(seed=cfg.seed + seed_offset)
     for ex in ds:
         ans = extract_answer(ex["answer"])
@@ -216,6 +226,7 @@ def _math_prompts(cfg: Config, seed_offset: int = 0):
     streams = {}
     for i, name in enumerate(MATH_CONFIGS):
         ds = load_dataset("EleutherAI/hendrycks_math", name=name, split="train", cache_dir=cache_dir)
+        ds = _split_train_val(ds, 32, take_val=False)
         streams[name] = iter(ds.shuffle(seed=cfg.seed + seed_offset + i))
     alive = set(streams)
     while alive:
@@ -244,6 +255,7 @@ def _arc_prompts(cfg: Config, seed_offset: int = 0):
     streams = {}
     for i, name in enumerate(("ARC-Challenge", "ARC-Easy")):
         ds = load_dataset("allenai/ai2_arc", name=name, split="train", cache_dir=cache_dir)
+        ds = _split_train_val(ds, 64, take_val=False)
         streams[name] = iter(ds.shuffle(seed=cfg.seed + seed_offset + i))
     alive = set(streams)
     while alive:
@@ -654,7 +666,8 @@ def _eval_split_examples(cfg: Config) -> dict[str, list[tuple[str, str]]]:
     out: dict[str, list[tuple[str, str]]] = {}
 
     try:
-        ds = load_dataset("openai/gsm8k", name="main", split="test", cache_dir=cache_dir)
+        ds = load_dataset("openai/gsm8k", name="main", split="train", cache_dir=cache_dir)
+        ds = _split_train_val(ds, max(128, per_bench), take_val=True)
         items = []
         for ex in ds:
             ans = extract_answer(ex["answer"])
@@ -669,7 +682,7 @@ def _eval_split_examples(cfg: Config) -> dict[str, list[tuple[str, str]]]:
 
     try:
         math_iters = [
-            iter(load_dataset("EleutherAI/hendrycks_math", name=name, split="test", cache_dir=cache_dir))
+            iter(_split_train_val(load_dataset("EleutherAI/hendrycks_math", name=name, split="train", cache_dir=cache_dir), 32, take_val=True))
             for name in MATH_CONFIGS
         ]
         items = []
@@ -693,7 +706,7 @@ def _eval_split_examples(cfg: Config) -> dict[str, list[tuple[str, str]]]:
 
     try:
         arc_iters = [
-            iter(load_dataset("allenai/ai2_arc", name=name, split="test", cache_dir=cache_dir))
+            iter(_split_train_val(load_dataset("allenai/ai2_arc", name=name, split="train", cache_dir=cache_dir), 64, take_val=True))
             for name in ("ARC-Challenge", "ARC-Easy")
         ]
         items = []

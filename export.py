@@ -234,7 +234,7 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
     if not os.path.exists(model_src_path):
         raise FileNotFoundError(f"Required source file missing for export: {model_src_path}")
     with open(model_src_path, "r", encoding="utf-8") as rf:
-        model_src = rf.read()
+        model_src = rf.read().replace("from config import Config", "from typing import Any as Config")
     with open(os.path.join(output_dir, "modeling_reasoning_lm.py"), "w", encoding="utf-8") as f:
         f.write(model_src.rstrip() + "\n\n" + _WRAPPER_PY)
     for fname in ("model.py", "config.py"):
