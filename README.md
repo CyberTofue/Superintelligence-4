@@ -57,9 +57,28 @@ Control reasoning depth at inference time via the system prompt:
 - `Reasoning effort: medium` (balanced step-by-step reasoning)
 - `Reasoning effort: high` (extended multi-step reasoning)
 
-## Tool Calling
+## Tool Calling & OpenAI Responses API
 
-Superintelligence 4 supports native function calling using the standard Hermes/Qwen3 `<tool_call>` and `<tool_response>` XML/JSON convention (compatible with `transformers`, `vLLM --tool-call-parser hermes`, `llama.cpp`, and `Ollama`). Pass OpenAI-style `tools=[...]` directly to `tokenizer.apply_chat_template(...)`.
+Superintelligence 4 supports native function calling and the **OpenAI Responses API (`/v1/responses`)** as well as Chat Completions (`/v1/chat/completions`) using the Hermes/Qwen3 `<tool_call>` and `<tool_response>` XML/JSON convention and `<think>...</think>` reasoning blocks.
+
+The exported `chat_template.jinja` natively handles:
+- **`developer` and `system` roles** (including Responses API `instructions`)
+- **Structured content-part arrays** (`input_text`, `output_text`, `text`)
+- **Flat Responses API tools and nested Chat Completions tools** (normalized to the trained `<tools>` schema)
+- **`reasoning_effort` (`none`, `low`, `medium`, `high`) and `enable_thinking`** template kwargs (automatically injecting `Reasoning effort: <level>` and prefilling `<think></think>` when `none` / `enable_thinking=False`)
+- **Interleaved `reasoning_content` preservation** across multi-step tool-calling loops while stripping completed `<think>` blocks from earlier user turns
+
+Serve via vLLM with full `/v1/responses` reasoning + tool-calling support:
+
+```bash
+vllm serve <exported-model-dir> \
+  --trust-remote-code \
+  --reasoning-parser deepseek_r1 \
+  --enable-auto-tool-choice \
+  --tool-call-parser hermes
+```
+
+Pass OpenAI-style `tools=[...]` and `reasoning={"effort": "medium"}` directly to `/v1/responses` or `tokenizer.apply_chat_template(...)`.
 
 ## Project Structure
 
