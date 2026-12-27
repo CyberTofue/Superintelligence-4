@@ -862,7 +862,11 @@ def _smoltalk2_tool_sft_stream(source: Source, cfg: Config, seed_offset: int = 0
     while True:
         yielded = False
         for ex in stream_source(source, seed=cfg.seed + seed_offset + epoch, buffer_size=256, data_dir=cfg.data_dir):
-            kwargs = ex.get("chat_template_kwargs") or {}
+            kwargs = ex.get("chat_template_kwargs")
+            if isinstance(kwargs, str):
+                kwargs = _parse_json_or_literal(kwargs)
+            if not isinstance(kwargs, dict):
+                continue
             tools = _extract_tools_list(kwargs.get("xml_tools"))
             msgs = _build_tool_messages(ex.get("messages"), tools, rng)
             if msgs is None:
