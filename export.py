@@ -375,7 +375,7 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
                 "{%- if loop.first and content -%}{{- '\\n' }}{%- elif not loop.first -%}{{- '\\n' }}{%- endif -%}"
                 "{{- '<tool_call>\\n{\"name\": ' + (fn['name'] | tojson) + ', \"arguments\": ' }}"
                 "{%- set fn_args = fn.get('arguments', {}) -%}"
-                "{%- if fn_args is string -%}{{- fn_args }}{%- else -%}{{- fn_args | tojson }}{%- endif -%}"
+                "{%- if fn_args is string and fn_args | trim -%}{{- fn_args }}{%- elif fn_args is string -%}{{- '{}' }}{%- else -%}{{- fn_args | tojson }}{%- endif -%}"
                 "{{- '}\\n</tool_call>' }}"
                 "{%- endfor -%}"
                 "{%- endif -%}"
