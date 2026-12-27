@@ -51,7 +51,7 @@ class Config:
     warmup_steps: int = 2000
     cooldown_fraction: float = 0.1
     phase1_fraction: float = 0.7
-    total_tokens: int = 500_000_000_000
+    total_tokens: int = 1_000_000_000_000
 
     log_interval: int = 10
     eval_interval: int = 500
@@ -73,7 +73,7 @@ class Config:
     longctx_enabled: bool = True
     longctx_max_seq_len: int = 131072
     longctx_rope_theta: float = 1_000_000.0
-    longctx_tokens: int = 8_000_000_000
+    longctx_tokens: int = 15_000_000_000
     longctx_micro_batch_size: int = 1
     longctx_grad_accum_steps: int = 8
     longctx_lr: float = 4.5e-5
@@ -86,10 +86,10 @@ class Config:
     longctx_output: str = "checkpoints/longctx/latest.pt"
 
     sft_max_seq_len: int = 16384
-    sft_steps: int = 4000
+    sft_steps: int = 6000
     sft_lr: float = 6e-5
     sft_min_lr: float = 3e-6
-    sft_warmup_steps: int = 200
+    sft_warmup_steps: int = 300
     sft_eval_interval: int = 250
     sft_eval_steps: int = 8
     sft_bench_interval: int = 500
@@ -110,6 +110,21 @@ class Config:
     sft_chat_weight: float = 0.18
     sft_tool_weight: float = 0.08
     sft_output: str = "checkpoints/sft/latest.pt"
+
+    opd_teacher_model: str | None = None
+    opd_steps: int = 1000
+    opd_prompts_per_step: int = 4
+    opd_group_size: int = 4
+    opd_lr: float = 5e-6
+    opd_min_lr: float = 5e-7
+    opd_warmup_steps: int = 50
+    opd_kl_coef: float = 0.01
+    opd_adv_clip: float = 5.0
+    opd_max_new_tokens: int = 1024
+    opd_temperature: float = 0.85
+    opd_eval_interval: int = 100
+    opd_save_interval: int = 100
+    opd_output: str = "checkpoints/opd/latest.pt"
 
     grpo_steps: int = 3000
     grpo_prompts_per_step: int = 4

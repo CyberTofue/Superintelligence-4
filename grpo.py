@@ -833,12 +833,9 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
         if isinstance(ckpt_payload, dict) and "model" in ckpt_payload:
             clean_m = {k: v for k, v in _strip_compile_prefix(ckpt_payload["model"]).items() if not k.startswith("mtp.")}
             model.load_state_dict(clean_m)
-            if "ref_model" in ckpt_payload:
+            if ckpt_payload.get("stage") == "grpo" and "ref_model" in ckpt_payload and "optimizer" in ckpt_payload:
                 clean_r = {k: v for k, v in _strip_compile_prefix(ckpt_payload["ref_model"]).items() if not k.startswith("mtp.")}
                 ref_model.load_state_dict(clean_r)
-            else:
-                ref_model.load_state_dict(model.state_dict())
-            if "ref_model" in ckpt_payload and "optimizer" in ckpt_payload:
                 optimizer.load_state_dict(ckpt_payload["optimizer"])
                 start_step = int(ckpt_payload.get("step", 0))
                 if "rng_torch" in ckpt_payload:
@@ -849,6 +846,8 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                         torch.cuda.set_rng_state_all(cuda_states)
                     elif cuda_states:
                         torch.cuda.set_rng_state(cuda_states[0])
+            else:
+                ref_model.load_state_dict(model.state_dict())
         else:
             load_model_checkpoint(checkpoint, model, device)
             ref_model.load_state_dict(model.state_dict())
@@ -1049,6 +1048,8 @@ if __name__ == "__main__":
         checkpoint = sys.argv[1]
     else:
         latest_grpo, _, _ = stage_paths(cfg, "grpo")
-        handoff = stage_handoff_path(cfg, "sft")
+        opd_handoff = stage_handoff_path(cfg, "opd")
+        sft_handoff = stage_handoff_path(cfg, "sft")
+        handoff = opd_handoff if (getattr(cfg, "opd_teacher_model", None) and os.path.exists(opd_handoff)) else sft_handoff
         checkpoint = latest_grpo if os.path.exists(latest_grpo) else (handoff if os.path.exists(handoff) else cfg.resume_path)
     train_grpo(cfg, load_tokenizer(max_vocab=cfg.vocab_size, data_dir=cfg.data_dir), checkpoint=checkpoint)

@@ -6,6 +6,7 @@ from checkpoints import stage_complete, stage_handoff_path, stage_paths
 from config import Config
 from grpo import train_grpo
 from model import Model
+from opd import train_opd
 from sft import train_sft
 from tokenizer import load_tokenizer
 from train import _dist_info, train, train_longctx
@@ -67,10 +68,18 @@ def main():
         checkpoint = latest_sft if os.path.exists(latest_sft) else stage_handoff_path(cfg, pre_sft_stage)
         train_sft(cfg, tokenizer, device, checkpoint=checkpoint)
 
-    if is_main and stage_complete(cfg, "sft") and not stage_complete(cfg, "grpo"):
+    opd_active = bool(getattr(cfg, "opd_teacher_model", None))
+    if is_main and opd_active and stage_complete(cfg, "sft") and not stage_complete(cfg, "opd"):
+        print("Stage: opd")
+        latest_opd, _, _ = stage_paths(cfg, "opd")
+        checkpoint = latest_opd if os.path.exists(latest_opd) else stage_handoff_path(cfg, "sft")
+        train_opd(cfg, tokenizer, device, checkpoint=checkpoint)
+
+    pre_grpo_stage = "opd" if opd_active else "sft"
+    if is_main and stage_complete(cfg, pre_grpo_stage) and not stage_complete(cfg, "grpo"):
         print("Stage: grpo")
         latest_grpo, _, _ = stage_paths(cfg, "grpo")
-        checkpoint = latest_grpo if os.path.exists(latest_grpo) else stage_handoff_path(cfg, "sft")
+        checkpoint = latest_grpo if os.path.exists(latest_grpo) else stage_handoff_path(cfg, pre_grpo_stage)
         train_grpo(cfg, tokenizer, device, checkpoint=checkpoint)
 
     if is_main and stage_complete(cfg, "grpo"):

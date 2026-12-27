@@ -1,0 +1,431 @@
+import os
+import random
+import time
+import torch
+import torch.nn.functional as F
+from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
+from config import Config
+from grpo import (
+    _completion_logprobs_batch,
+    _kl_k3,
+    _prompt_stream,
+    _sample_group,
+    _sync_tied_embeddings,
+    evaluate_grpo,
+)
+from model import Model
+from sft import effort_system_prompt
+from train import _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
+
+
+def _tokenizers_compatible(student_tok, teacher_tok) -> bool:
+    if teacher_tok is student_tok:
+        return True
+    try:
+        probe = "Solve 2x + 3 = 11.\n<think>\n2x = 8\n</think>\n\\boxed{4}"
+        s_ids = student_tok(probe, add_special_tokens=False).input_ids
+        t_ids = teacher_tok(probe, add_special_tokens=False).input_ids
+        return s_ids == t_ids
+    except Exception:
+        return False
+
+
+def _special_token_id_set(tok) -> set[int]:
+    ids: set[int] = set()
+    for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "unk_token_id"):
+        val = getattr(tok, attr, None)
+        if isinstance(val, int) and val >= 0:
+            ids.add(val)
+    for marker in ("<|end|>", "<|endoftext|>", "<think>", "</think>"):
+        try:
+            cid = tok.convert_tokens_to_ids(marker)
+            if isinstance(cid, int) and cid >= 0 and cid != getattr(tok, "unk_token_id", -1):
+                ids.add(cid)
+        except Exception:
+            pass
+    return ids
+
+
+@torch.no_grad()
+def _teacher_token_logprobs_aligned(
+    teacher_model,
+    prompt_ids: list[int],
+    comp_list: list[list[int]],
+    device: torch.device,
+    use_bf16: bool,
+) -> list[torch.Tensor]:
+    if not comp_list:
+        return []
+    prompt_len = len(prompt_ids)
+    max_comp = max((len(c) for c in comp_list), default=0)
+    if max_comp == 0:
+        return [torch.empty(0, dtype=torch.float32, device=device) for _ in comp_list]
+    t_device = next(teacher_model.parameters()).device
+    batch_size = len(comp_list)
+    total_len = prompt_len + max_comp
+    pad_id = int(getattr(getattr(teacher_model, "config", None), "pad_token_id", None) or 0)
+    seq = torch.full((batch_size, total_len), pad_id, dtype=torch.long, device=t_device)
+    attn_mask = torch.zeros((batch_size, total_len), dtype=torch.long, device=t_device)
+    prompt_t = torch.tensor(prompt_ids, dtype=torch.long, device=t_device)
+    for i, comp in enumerate(comp_list):
+        seq[i, :prompt_len] = prompt_t
+        attn_mask[i, :prompt_len] = 1
+        if comp:
+            seq[i, prompt_len : prompt_len + len(comp)] = torch.tensor(comp, dtype=torch.long, device=t_device)
+            attn_mask[i, prompt_len : prompt_len + len(comp)] = 1
+    with torch.autocast(device_type=t_device.type, dtype=torch.bfloat16, enabled=(use_bf16 and t_device.type == "cuda")):
+        if isinstance(teacher_model, Model):
+            out = teacher_model(seq[:, :-1], key_padding_mask=attn_mask[:, :-1].bool(), use_cache=False)
+        else:
+            out = teacher_model(input_ids=seq[:, :-1], attention_mask=attn_mask[:, :-1], use_cache=False)
+        logits = out.logits if hasattr(out, "logits") else out
+    comp_logits = logits[:, prompt_len - 1 : prompt_len - 1 + max_comp, :].float()
+    log_probs = F.log_softmax(comp_logits, dim=-1)
+    targets = seq[:, prompt_len : prompt_len + max_comp]
+    gathered = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    results: list[torch.Tensor] = []
+    for i, comp in enumerate(comp_list):
+        results.append(gathered[i, : len(comp)].to(device=device, dtype=torch.float32))
+    return results
+
+
+@torch.no_grad()
+def _teacher_seq_mean_logprobs_cross(
+    teacher_model,
+    teacher_tok,
+    student_tok,
+    messages: list[dict[str, str]],
+    comp_list: list[list[int]],
+    use_bf16: bool,
+) -> list[float]:
+    t_device = next(teacher_model.parameters()).device
+    try:
+        prompt_text = teacher_tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    except Exception:
+        prompt_text = "\n".join(f"{m['role']}: {m['content']}" for m in messages) + "\nassistant: "
+    prompt_ids = teacher_tok(prompt_text, add_special_tokens=False).input_ids
+    scores: list[float] = []
+    for comp in comp_list:
+        comp_text = student_tok.decode(comp, skip_special_tokens=True)
+        comp_ids = teacher_tok(comp_text, add_special_tokens=False).input_ids
+        if not comp_ids or not prompt_ids:
+            scores.append(0.0)
+            continue
+        max_len = int(getattr(getattr(teacher_model, "config", None), "max_position_embeddings", 8192) or 8192)
+        keep_p = max(1, max_len - len(comp_ids))
+        p_ids = prompt_ids[-keep_p:]
+        full_ids = (p_ids + comp_ids)[:max_len]
+        c_start = len(p_ids)
+        c_len = len(full_ids) - c_start
+        if c_len <= 0:
+            scores.append(0.0)
+            continue
+        seq = torch.tensor([full_ids], dtype=torch.long, device=t_device)
+        with torch.autocast(device_type=t_device.type, dtype=torch.bfloat16, enabled=(use_bf16 and t_device.type == "cuda")):
+            if isinstance(teacher_model, Model):
+                out = teacher_model(seq[:, :-1], use_cache=False)
+            else:
+                out = teacher_model(input_ids=seq[:, :-1], use_cache=False)
+            logits = out.logits if hasattr(out, "logits") else out
+        c_logits = logits[0, c_start - 1 : c_start - 1 + c_len, :].float()
+        lps = F.log_softmax(c_logits, dim=-1)
+        tgt = seq[0, c_start : c_start + c_len]
+        mean_lp = float(lps.gather(-1, tgt.unsqueeze(-1)).squeeze(-1).mean().item())
+        scores.append(mean_lp)
+    return scores
+
+
+def save_opd_checkpoint(
+    path: str,
+    step: int,
+    model: Model,
+    ref_model: Model,
+    optimizer: torch.optim.Optimizer,
+    cfg: Config,
+    *,
+    stage: str = "opd",
+    complete: bool = False,
+    metrics: dict | None = None,
+) -> None:
+    payload = build_payload(
+        cfg,
+        stage,
+        step,
+        model,
+        complete=complete,
+        metrics=metrics,
+        ref_model=ref_model.state_dict(),
+        optimizer=optimizer.state_dict(),
+        rng_torch=torch.get_rng_state(),
+        rng_cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+    )
+    save_payload(path, payload)
+
+
+def train_opd(
+    cfg: Config,
+    tok,
+    device: torch.device | None = None,
+    checkpoint: str | None = None,
+    teacher_model=None,
+    teacher_tok=None,
+) -> Model:
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    teacher_name = getattr(cfg, "opd_teacher_model", None)
+    if teacher_model is None and not teacher_name:
+        print("[opd] skipped: opd_teacher_model is not set")
+        return Model(Config(**{**vars(cfg), "use_mtp": False})).to(device)
+
+    torch.manual_seed(cfg.seed + 2048)
+    ckpt_payload = torch.load(checkpoint, map_location=device, weights_only=False) if (checkpoint and os.path.exists(checkpoint)) else None
+    opd_overrides = {"use_mtp": False}
+    if isinstance(ckpt_payload, dict) and isinstance(ckpt_payload.get("config"), dict):
+        for k in ("max_seq_len", "rope_theta", "rope_scaling_factor", "rope_original_max_len", "rope_yarn_beta_fast", "rope_yarn_beta_slow"):
+            if ckpt_payload["config"].get(k) is not None:
+                opd_overrides[k] = ckpt_payload["config"][k]
+    opd_cfg = Config(**{**vars(cfg), **opd_overrides})
+    model = Model(opd_cfg).to(device)
+    ref_model = Model(opd_cfg).to(device)
+    optimizer = build_adamw(model, lr=float(getattr(cfg, "opd_lr", 5e-6)), weight_decay=0.0)
+    start_step = 0
+
+    if ckpt_payload is not None:
+        if isinstance(ckpt_payload, dict) and "model" in ckpt_payload:
+            clean_m = {k: v for k, v in _strip_compile_prefix(ckpt_payload["model"]).items() if not k.startswith("mtp.")}
+            model.load_state_dict(clean_m)
+            if ckpt_payload.get("stage") == "opd" and "ref_model" in ckpt_payload and "optimizer" in ckpt_payload:
+                clean_r = {k: v for k, v in _strip_compile_prefix(ckpt_payload["ref_model"]).items() if not k.startswith("mtp.")}
+                ref_model.load_state_dict(clean_r)
+                optimizer.load_state_dict(ckpt_payload["optimizer"])
+                start_step = int(ckpt_payload.get("step", 0))
+                if "rng_torch" in ckpt_payload:
+                    torch.set_rng_state(ckpt_payload["rng_torch"].cpu())
+                if ckpt_payload.get("rng_cuda") is not None and torch.cuda.is_available():
+                    cuda_states = [s.cpu() for s in ckpt_payload["rng_cuda"]]
+                    if len(cuda_states) == torch.cuda.device_count():
+                        torch.cuda.set_rng_state_all(cuda_states)
+                    elif cuda_states:
+                        torch.cuda.set_rng_state(cuda_states[0])
+            else:
+                ref_model.load_state_dict(model.state_dict())
+        else:
+            load_model_checkpoint(checkpoint, model, device)
+            ref_model.load_state_dict(model.state_dict())
+    else:
+        ref_model.load_state_dict(model.state_dict())
+
+    _sync_tied_embeddings(model)
+    _sync_tied_embeddings(ref_model)
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    total_steps = max(1, int(getattr(cfg, "opd_steps", 1000)))
+    latest_path, best_path, _ = stage_paths(cfg, "opd")
+    status = read_status(cfg, "opd")
+    best_metric = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
+    latest_metric = status.get("latest_metric") if isinstance(status.get("latest_metric"), (int, float)) else None
+    metric_name = status.get("metric_name")
+    if start_step >= total_steps:
+        save_status(cfg, "opd", complete=True, step=start_step, metric_name=metric_name or "val_acc", latest_metric=latest_metric, best_metric=best_metric)
+        return model
+
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    if teacher_model is None:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        teacher_tok = AutoTokenizer.from_pretrained(teacher_name, trust_remote_code=True)
+        teacher_model = AutoModelForCausalLM.from_pretrained(
+            teacher_name,
+            trust_remote_code=True,
+            dtype=torch.bfloat16 if use_bf16 else torch.float32,
+            device_map="auto" if device.type == "cuda" else None,
+        )
+        if device.type != "cuda":
+            teacher_model = teacher_model.to(device)
+    if teacher_tok is None:
+        teacher_tok = tok
+    teacher_model.eval()
+    for p in teacher_model.parameters():
+        p.requires_grad_(False)
+
+    aligned_tok = _tokenizers_compatible(tok, teacher_tok)
+    special_ids = _special_token_id_set(tok)
+    mode_tag = "token-level reverse-KL" if aligned_tok else "cross-tokenizer sequence reverse-KL"
+    print(f"[opd] mode={mode_tag} | teacher={teacher_name or type(teacher_model).__name__}", flush=True)
+
+    prompts_per_step = max(1, int(getattr(cfg, "opd_prompts_per_step", 4)))
+    group_size = max(1, int(getattr(cfg, "opd_group_size", 4)))
+    opd_lr = float(getattr(cfg, "opd_lr", 5e-6))
+    opd_min_lr = float(getattr(cfg, "opd_min_lr", 5e-7))
+    warmup_steps = min(int(getattr(cfg, "opd_warmup_steps", 50)), total_steps)
+    kl_coef = float(getattr(cfg, "opd_kl_coef", 0.01))
+    adv_clip = float(getattr(cfg, "opd_adv_clip", 5.0))
+    max_new = max(16, int(getattr(cfg, "opd_max_new_tokens", 1024)))
+    temperature = float(getattr(cfg, "opd_temperature", 0.85))
+    tau_pos = float(getattr(cfg, "grpo_tau_pos", 1.0))
+    tau_neg = float(getattr(cfg, "grpo_tau_neg", 1.05))
+    eval_interval = int(getattr(cfg, "opd_eval_interval", 100))
+    save_interval = int(getattr(cfg, "opd_save_interval", 100))
+    min_ratio = opd_min_lr / opd_lr if opd_lr > 0 else 1.0
+    max_prompt = max(1, opd_cfg.max_seq_len - min(max_new, opd_cfg.max_seq_len - 1))
+
+    stream_epoch = start_step + 31
+    prompt_iter = iter(_prompt_stream(opd_cfg, seed_offset=stream_epoch))
+    effort_rng = random.Random(opd_cfg.seed + start_step + 503)
+    t0 = time.time()
+    model.train()
+
+    for step in range(start_step + 1, total_steps + 1):
+        mult = _lr_multiplier(step, total_steps, warmup_steps, min_ratio)
+        for group in optimizer.param_groups:
+            group["lr"] = opd_lr * mult
+        optimizer.zero_grad(set_to_none=True)
+
+        step_loss = 0.0
+        step_rkl = 0.0
+        total_seqs = 0
+        prompt_batches: list[tuple[list[int], list[dict[str, str]], list[list[int]]]] = []
+
+        for _ in range(prompts_per_step):
+            try:
+                question, _, extra_sys = next(prompt_iter)
+            except StopIteration:
+                stream_epoch += 1
+                prompt_iter = iter(_prompt_stream(opd_cfg, seed_offset=stream_epoch))
+                question, _, extra_sys = next(prompt_iter)
+            effort = effort_rng.choices(("low", "medium", "high"), weights=(0.3, 0.5, 0.2), k=1)[0]
+            sys_content = effort_system_prompt(effort)
+            if extra_sys:
+                sys_content = f"{sys_content}\n\n{extra_sys}"
+            messages = [{"role": "system", "content": sys_content}, {"role": "user", "content": question}]
+            prompt_text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            prompt_ids = tok(prompt_text, add_special_tokens=False).input_ids[-max_prompt:]
+            comp_list = _sample_group(model, tok, prompt_ids, group_size, max_new, temperature, device)
+            comp_list = [c for c in comp_list if len(c) > 0]
+            if comp_list:
+                prompt_batches.append((prompt_ids, messages, comp_list))
+                total_seqs += len(comp_list)
+
+        if total_seqs > 0:
+            for prompt_ids, messages, comp_list in prompt_batches:
+                with torch.no_grad():
+                    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                        old_logps = [lp.detach() for lp in _completion_logprobs_batch(model, prompt_ids, comp_list, device)]
+                        ref_logps = [lp.detach() for lp in _completion_logprobs_batch(ref_model, prompt_ids, comp_list, device)]
+                    if aligned_tok:
+                        teacher_logps = _teacher_token_logprobs_aligned(teacher_model, prompt_ids, comp_list, device, use_bf16)
+                        seq_advs = None
+                    else:
+                        t_means = _teacher_seq_mean_logprobs_cross(teacher_model, teacher_tok, tok, messages, comp_list, use_bf16)
+                        raw_advs = [tm - float(olp.mean().item()) for tm, olp in zip(t_means, old_logps)]
+                        mean_a = sum(raw_advs) / len(raw_advs)
+                        seq_advs = [max(-adv_clip, min(adv_clip, a - mean_a)) for a in raw_advs]
+                        teacher_logps = None
+
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    new_logps = _completion_logprobs_batch(model, prompt_ids, comp_list, device)
+                    group_loss = torch.zeros((), dtype=torch.float32, device=device)
+                    for idx_c, (comp, new_lp, old_lp, ref_lp) in enumerate(zip(comp_list, new_logps, old_logps, ref_logps)):
+                        if new_lp.numel() == 0:
+                            continue
+                        kl_tok = _kl_k3(new_lp, ref_lp)
+                        ratio = torch.exp((new_lp - old_lp).clamp(min=-20.0, max=20.0))
+                        if aligned_tok and teacher_logps is not None:
+                            t_lp = teacher_logps[idx_c]
+                            adv_tok = (t_lp - old_lp).clamp(min=-adv_clip, max=adv_clip)
+                            tok_mask = torch.tensor(
+                                [0.0 if tid in special_ids else 1.0 for tid in comp[: new_lp.numel()]],
+                                dtype=torch.float32,
+                                device=device,
+                            )
+                            denom = tok_mask.sum().clamp(min=1.0)
+                            tau_t = torch.where(adv_tok >= 0.0, torch.full_like(adv_tok, tau_pos), torch.full_like(adv_tok, tau_neg))
+                            pg_tok = -(4.0 / tau_t) * torch.sigmoid(tau_t * (ratio - 1.0)) * adv_tok
+                            pg_loss = (pg_tok * tok_mask).sum() / denom
+                            rkl_val = float(((old_lp - t_lp) * tok_mask).sum().item() / denom.item())
+                        else:
+                            adv_s = seq_advs[idx_c]
+                            adv_t = torch.tensor(adv_s, dtype=torch.float32, device=device)
+                            tau = tau_pos if adv_s >= 0.0 else tau_neg
+                            pg_loss = (-(4.0 / tau) * torch.sigmoid(tau * (ratio - 1.0)) * adv_t).mean()
+                            rkl_val = -adv_s
+                        seq_loss = pg_loss + kl_coef * kl_tok.mean()
+                        step_loss += float(seq_loss.item())
+                        step_rkl += rkl_val
+                        group_loss = group_loss + seq_loss / total_seqs
+                if group_loss.requires_grad:
+                    group_loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), opd_cfg.grad_clip)
+            optimizer.step()
+
+        avg_loss = step_loss / max(1, total_seqs)
+        avg_rkl = step_rkl / max(1, total_seqs)
+        metrics = {"loss": avg_loss, "rev_kl": avg_rkl}
+        if step == 1 or step % opd_cfg.log_interval == 0 or step == total_steps:
+            print(
+                f"opd step {step}/{total_steps} | loss {avg_loss:.4f} | rev_kl {avg_rkl:.4f} | "
+                f"seqs {total_seqs} | lr {optimizer.param_groups[0]['lr']:.2e} | {time.time() - t0:.1f}s",
+                flush=True,
+            )
+
+        if eval_interval > 0 and (step % eval_interval == 0 or step == total_steps):
+            val_acc, eval_scores = evaluate_grpo(model, opd_cfg, tok, device)
+            if val_acc == val_acc:
+                parts = [f"val_acc {val_acc:.4f}"] + [f"{k} {v:.4f}" for k, v in sorted(eval_scores.items())]
+                print(f"[opd eval step {step}] " + " | ".join(parts), flush=True)
+                metric_name = "val_acc"
+                latest_metric = val_acc
+                metrics["val_acc"] = val_acc
+                metrics.update(eval_scores)
+                if best_metric is None or val_acc > best_metric:
+                    best_metric = val_acc
+                    save_opd_checkpoint(best_path, step, model, ref_model, optimizer, opd_cfg, complete=False, metrics=metrics)
+
+        if save_interval > 0 and step % save_interval == 0 and step != total_steps:
+            save_opd_checkpoint(latest_path, step, model, ref_model, optimizer, opd_cfg, complete=False, metrics=metrics)
+            save_status(
+                cfg,
+                "opd",
+                complete=False,
+                step=step,
+                metric_name=metric_name or "rev_kl",
+                latest_metric=latest_metric if latest_metric is not None else avg_rkl,
+                best_metric=best_metric,
+            )
+
+        if step == total_steps:
+            if best_metric is None:
+                metric_name = "rev_kl"
+                latest_metric = avg_rkl
+                best_metric = avg_rkl
+                save_opd_checkpoint(best_path, step, model, ref_model, optimizer, opd_cfg, complete=False, metrics=metrics)
+            elif latest_metric is None:
+                latest_metric = avg_rkl
+            save_opd_checkpoint(latest_path, step, model, ref_model, optimizer, opd_cfg, complete=True, metrics=metrics)
+            save_status(
+                cfg,
+                "opd",
+                complete=True,
+                step=step,
+                metric_name=metric_name or "rev_kl",
+                latest_metric=latest_metric,
+                best_metric=best_metric,
+            )
+
+    return model
+
+
+if __name__ == "__main__":
+    import sys
+    from tokenizer import load_tokenizer
+    cfg = Config()
+    if len(sys.argv) > 1:
+        checkpoint = sys.argv[1]
+    else:
+        latest_opd, _, _ = stage_paths(cfg, "opd")
+        handoff = stage_handoff_path(cfg, "sft")
+        checkpoint = latest_opd if os.path.exists(latest_opd) else (handoff if os.path.exists(handoff) else cfg.resume_path)
+    train_opd(cfg, load_tokenizer(max_vocab=cfg.vocab_size, data_dir=cfg.data_dir), checkpoint=checkpoint)

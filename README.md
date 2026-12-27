@@ -41,10 +41,11 @@
 
 ## Training Pipeline
 
-1. **Pretraining**: 500B tokens (`1,048,576` tokens/step) at `16K` context across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with depth-2 MTP lookahead, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
-2. **Long-Context Extension (16K -> 128K)**: 8B tokens at `131,072` context with 8x YaRN scaling on global layers (keeping local sliding-window layers untouched at 10k theta), low learning rate (`4.5e-5`) with `1-sqrt` WSD cooldown, chunked LM-head cross-entropy, and a 60/40 long/short document mixture (`LONGCTX_MIX`) to preserve short-context accuracy.
+1. **Pretraining**: 1T tokens (`1,048,576` tokens/step) at `16K` context across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with depth-2 MTP lookahead, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
+2. **Long-Context Extension (16K -> 128K)**: 15B tokens at `131,072` context with 8x YaRN scaling on global layers (keeping local sliding-window layers untouched at 10k theta), low learning rate (`4.5e-5`) with `1-sqrt` WSD cooldown, chunked LM-head cross-entropy, and a 60/40 long/short document mixture (`LONGCTX_MIX`) to preserve short-context accuracy.
 3. **Supervised Fine-Tuning**: Adaptive Thinking + multi-source effort-bucketed CoT, multi-turn chat, and native tool-calling distillation (OpenMathInstruct-2, MetaMathQA, GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, SciQ, AI2 ARC, Llama-Nemotron Chat, SmolTalk2, Hermes Reasoning Tool Use, SmolAgents Tool Traces, and APIGen Function Calling) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`, up to 6144 reasoning tokens), adaptive empty `<think></think>` on simple chat, bidirectional topic switches, and Hermes/Qwen3-style `<tool_call>` / `<tool_response>` function calling with length-sorted microbatching, zero weight decay, per-turn assistant loss masking, held-out validation checkpointing, and live greedy benchmark evals.
-4. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, per-sequence normalized loss, strict accuracy-only dynamic sampling, parallel multi-prompt KV-cached rollouts, effort-budget rewards, verifiable math + strict JSON tool-call rewards, held-out GSM8K/MATH/ARC/Tool + WikiText-103 eval).
+4. **On-Policy Distillation (Optional)**: when `opd_teacher_model` is configured in `config.py`, runs reverse-KL on-policy distillation (`opd.py`) over student KV-cached rollouts scored by a stronger teacher in batched prefill mode (dense token-level reverse-KL with truncated advantages and special-token masking for same-tokenizer teachers, or length-normalized group-centered sequence reverse-KL for cross-tokenizer teachers such as Qwen3-32B).
+5. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, per-sequence normalized loss, strict accuracy-only dynamic sampling, parallel multi-prompt KV-cached rollouts, effort-budget rewards, verifiable math + strict JSON tool-call rewards, held-out GSM8K/MATH/ARC/Tool + WikiText-103 eval).
 
 ## Reasoning Effort Levels
 
@@ -69,8 +70,9 @@ Superintelligence 4 supports native function calling using the standard Hermes/Q
 | `data.py` | Streaming data mixture, local caching, and validation loader |
 | `model.py` | Transformer architecture with mHC, Gated Attention, and depth-2 MTP |
 | `train.py` | Pretraining, NorMuon Polar Switch + CWD, `1-sqrt` WSD, DDP, evaluation, and sampling |
-| `sft.py` | Effort-bucketed math/code/science CoT and multi-turn chat SFT with length-sorted batching |
-| `grpo.py` | Budget-aware SAPO + Dr. GRPO + DAPO reasoning post-training |
+| `sft.py` | Adaptive Thinking effort-bucketed CoT, multi-turn chat, and tool-calling SFT |
+| `opd.py` | Reverse-KL on-policy distillation (token-level & cross-tokenizer sequence-level) |
+| `grpo.py` | Budget-aware SAPO + Dr. GRPO + DAPO math and tool-calling RL |
 | `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
 | `export.py` | Hugging Face export |
 

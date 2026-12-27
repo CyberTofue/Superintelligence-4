@@ -4,7 +4,7 @@ import torch
 
 FORMAT = "reasoning-lm-checkpoint-v1"
 TOKENIZER_NAME = "microsoft/Phi-3-mini-4k-instruct"
-STAGES = ("pretrain", "longctx", "sft", "grpo")
+STAGES = ("pretrain", "longctx", "sft", "opd", "grpo")
 
 
 def stage_paths(cfg, stage: str) -> tuple[str, str, str]:
@@ -12,6 +12,7 @@ def stage_paths(cfg, stage: str) -> tuple[str, str, str]:
         "pretrain": cfg.pretrain_output,
         "longctx": cfg.longctx_output,
         "sft": cfg.sft_output,
+        "opd": cfg.opd_output,
         "grpo": cfg.grpo_output,
     }[stage]
     directory = os.path.dirname(latest) or os.path.join(cfg.ckpt_dir, stage)
