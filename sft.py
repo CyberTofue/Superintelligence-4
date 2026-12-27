@@ -335,15 +335,45 @@ def _build_tool_messages(raw_messages: list[dict], tools: list[dict], rng: rando
             else:
                 conv.append({"role": "user", "content": wrapped})
         elif raw_role in ("gpt", "assistant"):
-            if not content:
-                continue
-            reasoning, answer = _split_think_and_answer(content)
-            if not answer:
-                continue
-            fixed_answer = _canonicalize_tool_calls(answer)
+            raw_reasoning = _as_text(item.get("reasoning_content") if "reasoning_content" in item else item.get("reasoning"))
+            reasoning, answer = _split_think_and_answer(content) if content else ("", "")
+            if raw_reasoning and not reasoning:
+                reasoning = raw_reasoning
+            call_blocks: list[str] = []
+            raw_calls = item.get("tool_calls")
+            if isinstance(raw_calls, list) and raw_calls:
+                for tc in raw_calls:
+                    if not isinstance(tc, dict):
+                        return None
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    name = fn.get("name")
+                    if not name:
+                        return None
+                    args = fn.get("arguments", {})
+                    if isinstance(args, str):
+                        parsed_args = _parse_json_or_literal(args) if args.strip() else {}
+                        if isinstance(parsed_args, dict):
+                            args = parsed_args
+                        else:
+                            return None
+                    if not isinstance(args, dict):
+                        return None
+                    payload = json.dumps({"name": str(name), "arguments": args}, ensure_ascii=False)
+                    call_blocks.append(f"<tool_call>\n{payload}\n</tool_call>")
+            fixed_answer = _canonicalize_tool_calls(answer) if answer else ""
             if fixed_answer is None:
                 return None
-            if conv[-1]["role"] == "user" and _is_trivial_chat_prompt(conv[-1]["content"]):
+            if call_blocks:
+                calls_str = "\n".join(call_blocks)
+                fixed_answer = f"{fixed_answer}\n{calls_str}" if fixed_answer else calls_str
+            if not fixed_answer:
+                continue
+            if (
+                "<tool_call>" not in fixed_answer
+                and conv[-1]["role"] == "user"
+                and not conv[-1]["content"].startswith("<tool_response>")
+                and _is_trivial_chat_prompt(conv[-1]["content"])
+            ):
                 reasoning = ""
             full_asst = f"<think>\n{reasoning}\n</think>\n\n{fixed_answer}" if reasoning else fixed_answer
             if conv[-1]["role"] == "assistant":
@@ -914,7 +944,7 @@ def _procedural_tool_sft_stream(cfg: Config, seed_offset: int = 0):
                     {"role": "user", "content": f"What is {n} squared?"},
                     {"role": "assistant", "content": f"<think>\nNone of the provided tools are needed for basic arithmetic. {n} squared is {n} * {n} = {val}.\n</think>\n\n{val}"},
                 ], "", ""
-        elif roll < 0.75:
+        elif roll < 0.70:
             city = rng.choice(cities)
             unit = rng.choice(["celsius", "fahrenheit"])
             temp = rng.randint(5, 30) if unit == "celsius" else rng.randint(40, 86)
@@ -922,7 +952,7 @@ def _procedural_tool_sft_stream(cfg: Config, seed_offset: int = 0):
             call_json = json.dumps({"name": "get_weather", "arguments": {"city": city, "unit": unit}}, ensure_ascii=False)
             resp_json = json.dumps({"city": city, "temperature": temp, "unit": unit, "condition": cond}, ensure_ascii=False)
             call_turn = f"<think>\nThe user wants the current weather in {city} in {unit}. I should call get_weather.\n</think>\n\n<tool_call>\n{call_json}\n</tool_call>"
-            if rng.random() < 0.5:
+            if rng.random() < 0.45:
                 yield [
                     {"role": "system", "content": sys_block},
                     {"role": "user", "content": f"What's the weather in {city} in {unit}?"},
@@ -932,25 +962,58 @@ def _procedural_tool_sft_stream(cfg: Config, seed_offset: int = 0):
                 yield [
                     {"role": "system", "content": sys_block},
                     {"role": "user", "content": f"What's the weather in {city} in {unit}?"},
-                    {"role": "assistant", "content": f"<tool_call>\n{call_json}\n</tool_call>"},
+                    {"role": "assistant", "content": call_turn},
                     {"role": "user", "content": f"<tool_response>\n{resp_json}\n</tool_response>"},
                     {"role": "assistant", "content": f"<think>\nThe tool returned {temp} degrees {unit} and {cond} for {city}.\n</think>\n\nIt is currently {temp} degrees {unit} and {cond} in {city}."},
                 ], "", ""
-        else:
-            sym, comp, price = rng.choice(tickers)
-            call_json = json.dumps({"name": "get_stock_price", "arguments": {"ticker": sym}}, ensure_ascii=False)
-            resp_json = json.dumps({"ticker": sym, "price_usd": price}, ensure_ascii=False)
+        elif roll < 0.85:
+            c1, c2 = rng.sample(cities, 2)
+            t1, t2 = rng.randint(8, 28), rng.randint(8, 28)
+            call1 = json.dumps({"name": "get_weather", "arguments": {"city": c1, "unit": "celsius"}}, ensure_ascii=False)
+            call2 = json.dumps({"name": "get_weather", "arguments": {"city": c2, "unit": "celsius"}}, ensure_ascii=False)
+            r1 = json.dumps({"city": c1, "temperature": t1, "unit": "celsius"}, ensure_ascii=False)
+            r2 = json.dumps({"city": c2, "temperature": t2, "unit": "celsius"}, ensure_ascii=False)
+            par_turn = f"<think>\nI need weather data for both {c1} and {c2}, so I can call get_weather twice in parallel.\n</think>\n\n<tool_call>\n{call1}\n</tool_call>\n<tool_call>\n{call2}\n</tool_call>"
+            warmer = c1 if t1 >= t2 else c2
             if rng.random() < 0.5:
                 yield [
                     {"role": "system", "content": sys_block},
-                    {"role": "user", "content": f"Check the latest stock price for {comp} ({sym})."},
-                    {"role": "assistant", "content": f"<think>\nI should call get_stock_price with ticker {sym}.\n</think>\n\n<tool_call>\n{call_json}\n</tool_call>"},
+                    {"role": "user", "content": f"Compare the current temperatures in {c1} and {c2} in celsius."},
+                    {"role": "assistant", "content": par_turn},
                 ], "", ""
             else:
                 yield [
                     {"role": "system", "content": sys_block},
+                    {"role": "user", "content": f"Compare the current temperatures in {c1} and {c2} in celsius."},
+                    {"role": "assistant", "content": par_turn},
+                    {"role": "user", "content": f"<tool_response>\n{r1}\n</tool_response>\n<tool_response>\n{r2}\n</tool_response>"},
+                    {"role": "assistant", "content": f"<think>\n{c1} is {t1}C and {c2} is {t2}C, so {warmer} is warmer (or tied).\n</think>\n\n{c1} is currently {t1}C and {c2} is {t2}C."},
+                ], "", ""
+        else:
+            sym, comp, price = rng.choice(tickers)
+            call_json = json.dumps({"name": "get_stock_price", "arguments": {"ticker": sym}}, ensure_ascii=False)
+            call_turn = f"<think>\nI should call get_stock_price with ticker {sym}.\n</think>\n\n<tool_call>\n{call_json}\n</tool_call>"
+            if rng.random() < 0.35:
+                err_json = json.dumps({"error": f"Ticker {sym} temporarily unavailable"}, ensure_ascii=False)
+                yield [
+                    {"role": "system", "content": sys_block},
                     {"role": "user", "content": f"Check the latest stock price for {comp} ({sym})."},
-                    {"role": "assistant", "content": f"<tool_call>\n{call_json}\n</tool_call>"},
+                    {"role": "assistant", "content": call_turn},
+                    {"role": "user", "content": f"<tool_response>\n{err_json}\n</tool_response>"},
+                    {"role": "assistant", "content": f"<think>\nThe tool returned an error, so I should inform the user instead of guessing a price.\n</think>\n\nI couldn't retrieve the current stock price for {comp} ({sym}) because the quote service reported that the ticker is temporarily unavailable."},
+                ], "", ""
+            elif rng.random() < 0.5:
+                yield [
+                    {"role": "system", "content": sys_block},
+                    {"role": "user", "content": f"Check the latest stock price for {comp} ({sym})."},
+                    {"role": "assistant", "content": call_turn},
+                ], "", ""
+            else:
+                resp_json = json.dumps({"ticker": sym, "price_usd": price}, ensure_ascii=False)
+                yield [
+                    {"role": "system", "content": sys_block},
+                    {"role": "user", "content": f"Check the latest stock price for {comp} ({sym})."},
+                    {"role": "assistant", "content": call_turn},
                     {"role": "user", "content": f"<tool_response>\n{resp_json}\n</tool_response>"},
                     {"role": "assistant", "content": f"<think>\nThe quote for {sym} is ${price}.\n</think>\n\nThe latest stock price for {comp} ({sym}) is ${price}."},
                 ], "", ""
@@ -1063,6 +1126,10 @@ def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, e
             last_asst = idx
     if last_asst < 0:
         return [], []
+    last_real_user = -1
+    for idx, msg in enumerate(body[: last_asst + 1]):
+        if msg["role"] == "user" and not msg["content"].strip().startswith("<tool_response>"):
+            last_real_user = idx
     conv: list[dict[str, str]] = [{"role": "system", "content": sys_content}]
     for idx, msg in enumerate(body[: last_asst + 1]):
         role = msg["role"]
@@ -1070,7 +1137,10 @@ def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, e
         if role == "assistant":
             reasoning, answer = _split_think_and_answer(content)
             if idx < last_asst:
-                content = answer
+                if idx > last_real_user and reasoning:
+                    content = f"<think>\n{reasoning}\n</think>\n\n{answer}"
+                else:
+                    content = answer
             else:
                 content = _build_effort_reply(reasoning, answer, effort if reasoning else "none")
         conv.append({"role": role, "content": content})
