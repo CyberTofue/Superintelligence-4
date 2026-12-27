@@ -129,18 +129,67 @@ _SFT_APIGEN_TOOL_SOURCE = Source(
     "train",
     ("query", "tools", "answers"),
 )
-_GREETING_LEAK_PHRASES = (
-    "okay, the user just said",
-    "acknowledge their greeting",
-    "how can i assist you today",
-    "keep it friendly and open-ended",
-    "keep the tone positive and welcoming",
+_REASONING_CUES = (
+    "why",
+    "how",
+    "prove",
+    "solve",
+    "calculate",
+    "compute",
+    "explain",
+    "compare",
+    "derive",
+    "find",
+    "evaluate",
+    "write",
+    "code",
+    "debug",
+    "implement",
+    "list",
+    "difference",
+    "convert",
+    "translate",
+    "summarize",
+    "analyze",
+    "analyse",
 )
+_STRUCTURAL_OPS = set("0123456789=+*/^%<>[]{}()`\\")
 
 
-def _has_greeting_leak(text: str) -> bool:
-    low = text.lower()
-    return any(p in low for p in _GREETING_LEAK_PHRASES)
+def _is_trivial_chat_prompt(text: str) -> bool:
+    s = text.strip()
+    if not s or len(s) > 48:
+        return False
+    if any(ch in _STRUCTURAL_OPS for ch in s):
+        return False
+    words = re.findall(r"[a-zA-Z']+", s.lower())
+    if not words or len(words) > 8:
+        return False
+    return not any(w in _REASONING_CUES for w in words)
+
+
+def _strip_trivial_thoughts(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    last_user = ""
+    for msg in messages:
+        role = msg["role"]
+        content = msg["content"]
+        if role == "user":
+            last_user = content
+            out.append(msg)
+        elif role == "assistant":
+            if _is_trivial_chat_prompt(last_user):
+                _, answer = _split_think_and_answer(content)
+                out.append({"role": "assistant", "content": answer or content})
+            else:
+                out.append(msg)
+        else:
+            out.append(msg)
+    return out
+
+
+def _sample_adaptive_effort(rng: random.Random) -> str:
+    return rng.choices(("none", "low", "medium"), weights=(0.45, 0.30, 0.25), k=1)[0]
 
 
 def effort_system_prompt(effort: str) -> str:
@@ -291,8 +340,8 @@ def _build_tool_messages(raw_messages: list[dict], tools: list[dict], rng: rando
             fixed_answer = _canonicalize_tool_calls(answer)
             if fixed_answer is None:
                 return None
-            if _has_greeting_leak(fixed_answer) or (reasoning and _has_greeting_leak(reasoning)):
-                return None
+            if conv[-1]["role"] == "user" and _is_trivial_chat_prompt(conv[-1]["content"]):
+                reasoning = ""
             full_asst = f"<think>\n{reasoning}\n</think>\n\n{fixed_answer}" if reasoning else fixed_answer
             if conv[-1]["role"] == "assistant":
                 continue
@@ -542,7 +591,7 @@ def _nemotron_chat_sft_stream(cfg: Config, seed_offset: int = 0):
                 msgs = _normalize_chat_messages(list(raw_in) + [{"role": "assistant", "content": output}])
                 if msgs is not None:
                     yielded = True
-                    yield msgs, "", ""
+                    yield _strip_trivial_thoughts(msgs), "", ""
                 continue
             prompt = _as_text(raw_in)
             if not prompt:
@@ -550,6 +599,8 @@ def _nemotron_chat_sft_stream(cfg: Config, seed_offset: int = 0):
             reasoning, answer = _split_think_and_answer(output)
             if not answer:
                 continue
+            if _is_trivial_chat_prompt(prompt):
+                reasoning = ""
             yielded = True
             yield prompt, reasoning, answer
         if not yielded:
@@ -565,10 +616,8 @@ def _smoltalk_sft_stream(source: Source, cfg: Config, seed_offset: int = 0):
             msgs = _normalize_chat_messages(ex.get("messages"))
             if msgs is None:
                 continue
-            if any(m["role"] == "assistant" and _has_greeting_leak(m["content"]) for m in msgs):
-                continue
             yielded = True
-            yield msgs, "", ""
+            yield _strip_trivial_thoughts(msgs), "", ""
         if not yielded:
             return
         epoch += 1
@@ -1054,17 +1103,30 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
     sort_pool_size = max(cfg.micro_batch_size, cfg.micro_batch_size * 16)
     pool: list[tuple[list[int], list[int]]] = []
     recent_math: list[tuple[str, str]] = []
+    recent_chat: list[tuple[str, str]] = []
     for question, reasoning, final_body in _sft_example_stream(cfg, seed_offset=seed_offset):
         if isinstance(question, list):
+            if len(question) >= 2 and question[0]["role"] == "user" and question[1]["role"] == "assistant":
+                u0 = question[0]["content"].strip()
+                _, a0 = _split_think_and_answer(question[1]["content"])
+                if 2 <= len(u0) < 260 and 2 <= len(a0) < 400:
+                    recent_chat.append((u0, a0))
+                    if len(recent_chat) > 64:
+                        recent_chat.pop(0)
             trimmed = list(question)
-            if recent_math and trimmed and trimmed[0]["role"] == "user" and rng.random() < 0.20:
+            if recent_math and trimmed and trimmed[0]["role"] == "user" and rng.random() < 0.30:
                 mq, ma = rng.choice(recent_math)
                 trimmed = [{"role": "user", "content": mq}, {"role": "assistant", "content": ma}] + trimmed
+            elif len(recent_chat) >= 2 and trimmed and trimmed[0]["role"] == "user" and rng.random() < 0.15:
+                cq, ca = rng.choice(recent_chat)
+                if cq != trimmed[0]["content"].strip():
+                    trimmed = [{"role": "user", "content": cq}, {"role": "assistant", "content": ca}] + trimmed
             ids, labels = [], []
             while trimmed:
                 effort = _classify_messages_effort(trimmed, tok, cfg)
                 if effort is not None:
-                    ids, labels = format_sft_messages(trimmed, tok, cfg.max_seq_len, effort=effort)
+                    sys_effort = _sample_adaptive_effort(rng) if effort == "none" else effort
+                    ids, labels = format_sft_messages(trimmed, tok, cfg.max_seq_len, effort=sys_effort)
                     if len(ids) < cfg.max_seq_len:
                         break
                 trimmed.pop()
@@ -1077,15 +1139,30 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
                 recent_math.append((question, final_body))
                 if len(recent_math) > 64:
                     recent_math.pop(0)
-            if not reasoning or rng.random() < none_prob:
+            if not reasoning:
                 effort = "none"
+                sys_effort = _sample_adaptive_effort(rng)
+            elif rng.random() < none_prob:
+                effort = "none"
+                sys_effort = "none"
             else:
                 r_len = len(tok(reasoning, add_special_tokens=False).input_ids)
                 effort = _classify_effort(r_len, cfg)
                 if effort is None:
                     continue
+                sys_effort = effort
             reply = _build_effort_reply(reasoning, final_body, effort)
-            ids, labels = format_sft_example(question, reply, tok, cfg.max_seq_len, effort=effort)
+            if recent_chat and rng.random() < 0.15:
+                cq, ca = rng.choice(recent_chat)
+                stitched = [
+                    {"role": "user", "content": cq},
+                    {"role": "assistant", "content": ca},
+                    {"role": "user", "content": question},
+                    {"role": "assistant", "content": reply},
+                ]
+                ids, labels = format_sft_messages(stitched, tok, cfg.max_seq_len, effort=sys_effort)
+            else:
+                ids, labels = format_sft_example(question, reply, tok, cfg.max_seq_len, effort=sys_effort)
             if len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
                 continue
         pool.append((ids, labels))
@@ -1201,7 +1278,11 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                 if "rng_torch" in ckpt:
                     torch.set_rng_state(ckpt["rng_torch"].cpu())
                 if ckpt.get("rng_cuda") is not None and torch.cuda.is_available():
-                    torch.cuda.set_rng_state_all([s.cpu() for s in ckpt["rng_cuda"]])
+                    cuda_states = [s.cpu() for s in ckpt["rng_cuda"]]
+                    if len(cuda_states) == torch.cuda.device_count():
+                        torch.cuda.set_rng_state_all(cuda_states)
+                    elif cuda_states:
+                        torch.cuda.set_rng_state(cuda_states[0])
         else:
             load_model_checkpoint(checkpoint, model, device)
     start_tokens = tokens_seen

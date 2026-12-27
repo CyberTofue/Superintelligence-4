@@ -839,7 +839,11 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                 if "rng_torch" in ckpt_payload:
                     torch.set_rng_state(ckpt_payload["rng_torch"].cpu())
                 if ckpt_payload.get("rng_cuda") is not None and torch.cuda.is_available():
-                    torch.cuda.set_rng_state_all([s.cpu() for s in ckpt_payload["rng_cuda"]])
+                    cuda_states = [s.cpu() for s in ckpt_payload["rng_cuda"]]
+                    if len(cuda_states) == torch.cuda.device_count():
+                        torch.cuda.set_rng_state_all(cuda_states)
+                    elif cuda_states:
+                        torch.cuda.set_rng_state(cuda_states[0])
         else:
             load_model_checkpoint(checkpoint, model, device)
             ref_model.load_state_dict(model.state_dict())
