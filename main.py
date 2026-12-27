@@ -8,7 +8,7 @@ from grpo import train_grpo
 from model import Model
 from sft import train_sft
 from tokenizer import load_tokenizer
-from train import _dist_info, train
+from train import _dist_info, train, train_longctx
 
 
 def _param_count(cfg: Config) -> int:
@@ -50,10 +50,21 @@ def main():
     if is_ddp:
         dist.barrier()
 
-    if is_main and stage_complete(cfg, "pretrain") and not stage_complete(cfg, "sft"):
+    if getattr(cfg, "longctx_enabled", True) and stage_complete(cfg, "pretrain") and not stage_complete(cfg, "longctx"):
+        if is_main:
+            print("Stage: longctx")
+        latest_longctx, _, _ = stage_paths(cfg, "longctx")
+        checkpoint = latest_longctx if os.path.exists(latest_longctx) else stage_handoff_path(cfg, "pretrain")
+        train_longctx(cfg, tok=tokenizer, device=device, checkpoint=checkpoint)
+
+    if is_ddp:
+        dist.barrier()
+
+    pre_sft_stage = "longctx" if getattr(cfg, "longctx_enabled", True) else "pretrain"
+    if is_main and stage_complete(cfg, pre_sft_stage) and not stage_complete(cfg, "sft"):
         print("Stage: sft")
         latest_sft, _, _ = stage_paths(cfg, "sft")
-        checkpoint = latest_sft if os.path.exists(latest_sft) else stage_handoff_path(cfg, "pretrain")
+        checkpoint = latest_sft if os.path.exists(latest_sft) else stage_handoff_path(cfg, pre_sft_stage)
         train_sft(cfg, tokenizer, device, checkpoint=checkpoint)
 
     if is_main and stage_complete(cfg, "sft") and not stage_complete(cfg, "grpo"):

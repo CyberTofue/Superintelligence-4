@@ -4,12 +4,13 @@ import torch
 
 FORMAT = "reasoning-lm-checkpoint-v1"
 TOKENIZER_NAME = "microsoft/Phi-3-mini-4k-instruct"
-STAGES = ("pretrain", "sft", "grpo")
+STAGES = ("pretrain", "longctx", "sft", "grpo")
 
 
 def stage_paths(cfg, stage: str) -> tuple[str, str, str]:
     latest = {
         "pretrain": cfg.pretrain_output,
+        "longctx": cfg.longctx_output,
         "sft": cfg.sft_output,
         "grpo": cfg.grpo_output,
     }[stage]

@@ -91,22 +91,52 @@ class RMSNorm(nn.Module):
 
 
 class RotaryEmbedding(nn.Module):
-    def __init__(self, head_dim: int, max_seq_len: int, theta: float = 1_000_000.0):
+    def __init__(
+        self,
+        head_dim: int,
+        max_seq_len: int,
+        theta: float = 1_000_000.0,
+        scaling_factor: float = 1.0,
+        original_max_len: int = 16384,
+        beta_fast: float = 32.0,
+        beta_slow: float = 1.0,
+    ):
         super().__init__()
         self.head_dim = head_dim
         self.theta = float(theta)
+        self.scaling_factor = max(1.0, float(scaling_factor))
+        self.original_max_len = max(1, int(original_max_len))
+        self.beta_fast = float(beta_fast)
+        self.beta_slow = float(beta_slow)
         self._needs_init = False
         self._build_cache(max_seq_len, None)
 
+    def _compute_inv_freq(self, device: torch.device | None) -> tuple[torch.Tensor, float]:
+        pos_freqs = self.theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device) / self.head_dim)
+        inv_freq_extrapolation = 1.0 / pos_freqs
+        if self.scaling_factor <= 1.0:
+            return inv_freq_extrapolation, 1.0
+        inv_freq_interpolation = 1.0 / (self.scaling_factor * pos_freqs)
+        half = self.head_dim // 2
+        log_theta = math.log(self.theta)
+        low = max(math.floor((self.head_dim * math.log(self.original_max_len / (self.beta_fast * 2.0 * math.pi))) / (2.0 * log_theta)), 0)
+        high = min(math.ceil((self.head_dim * math.log(self.original_max_len / (self.beta_slow * 2.0 * math.pi))) / (2.0 * log_theta)), half - 1)
+        span = max(float(high - low), 1e-3)
+        ramp = ((torch.arange(half, dtype=torch.float32, device=device) - low) / span).clamp(0.0, 1.0)
+        extrap_factor = 1.0 - ramp
+        inv_freq = inv_freq_interpolation * (1.0 - extrap_factor) + inv_freq_extrapolation * extrap_factor
+        mscale = 0.1 * math.log(self.scaling_factor) + 1.0
+        return inv_freq, mscale
+
     def _build_cache(self, seq_len: int, device: torch.device | None = None) -> None:
         target_dev = device if device is not None else (self.inv_freq.device if hasattr(self, "inv_freq") else None)
-        inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=target_dev) / self.head_dim))
+        inv_freq, mscale = self._compute_inv_freq(target_dev)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         t = torch.arange(seq_len, device=inv_freq.device, dtype=inv_freq.dtype)
         freqs = torch.outer(t, inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
-        self.register_buffer("cos_cached", emb.cos()[None, None, :, :], persistent=False)
-        self.register_buffer("sin_cached", emb.sin()[None, None, :, :], persistent=False)
+        self.register_buffer("cos_cached", (emb.cos() * mscale)[None, None, :, :], persistent=False)
+        self.register_buffer("sin_cached", (emb.sin() * mscale)[None, None, :, :], persistent=False)
         self.max_cached = seq_len
         self._needs_init = inv_freq.device.type == "meta"
 
@@ -381,7 +411,15 @@ class Model(nn.Module):
 
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.embed_drop = nn.Dropout(cfg.dropout)
-        self.rope_global = RotaryEmbedding(self.head_dim, cfg.max_seq_len, cfg.rope_theta)
+        self.rope_global = RotaryEmbedding(
+            self.head_dim,
+            cfg.max_seq_len,
+            cfg.rope_theta,
+            scaling_factor=float(getattr(cfg, "rope_scaling_factor", 1.0)),
+            original_max_len=int(getattr(cfg, "rope_original_max_len", cfg.max_seq_len)),
+            beta_fast=float(getattr(cfg, "rope_yarn_beta_fast", 32.0)),
+            beta_slow=float(getattr(cfg, "rope_yarn_beta_slow", 1.0)),
+        )
         self.rope_local = RotaryEmbedding(self.head_dim, cfg.max_seq_len, cfg.rope_local_theta)
         self.layers = nn.ModuleList([Block(cfg, i) for i in range(cfg.n_layers)])
         self.norm = RMSNorm(cfg.d_model)
@@ -422,6 +460,7 @@ class Model(nn.Module):
         eos_token_id: int | None = None,
         block_masks: tuple | None = None,
         return_mtp: bool = False,
+        return_hidden: bool = False,
         pos_ids: torch.Tensor | None = None,
         key_padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple:
@@ -520,6 +559,19 @@ class Model(nn.Module):
 
         if self.mhc_streams > 1:
             x = x.mean(dim=2)
+
+        if return_hidden:
+            if return_mtp and self.mtp is not None and T > 1:
+                mtp_hiddens = []
+                h_mtp = x
+                for k_idx, head in enumerate(self.mtp):
+                    offset = k_idx + 1
+                    if T <= offset:
+                        break
+                    h_mtp = head(h_mtp[:, :-1], emb[:, offset:])
+                    mtp_hiddens.append(h_mtp)
+                return x, mtp_hiddens
+            return x
 
         logits = self._project_logits(x)
         if return_mtp and self.mtp is not None and T > 1:

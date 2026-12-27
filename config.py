@@ -13,6 +13,10 @@ class Config:
     max_seq_len: int = 16384
     rope_theta: float = 1_000_000.0
     rope_local_theta: float = 10_000.0
+    rope_scaling_factor: float = 1.0
+    rope_original_max_len: int = 16384
+    rope_yarn_beta_fast: float = 32.0
+    rope_yarn_beta_slow: float = 1.0
     sliding_window: int = 1024
     global_attention_every: int = 4
     logit_softcap: float = 30.0
@@ -66,6 +70,22 @@ class Config:
     pretrain_output: str = "checkpoints/pretrain/latest.pt"
     resume_path: str | None = None
 
+    longctx_enabled: bool = True
+    longctx_max_seq_len: int = 131072
+    longctx_rope_theta: float = 1_000_000.0
+    longctx_tokens: int = 8_000_000_000
+    longctx_micro_batch_size: int = 1
+    longctx_grad_accum_steps: int = 8
+    longctx_lr: float = 4.5e-5
+    longctx_min_lr: float = 4.5e-6
+    longctx_muon_lr: float = 4.5e-5
+    longctx_warmup_steps: int = 200
+    longctx_cooldown_fraction: float = 0.25
+    longctx_eval_interval: int = 250
+    longctx_save_interval: int = 250
+    longctx_output: str = "checkpoints/longctx/latest.pt"
+
+    sft_max_seq_len: int = 16384
     sft_steps: int = 4000
     sft_lr: float = 6e-5
     sft_min_lr: float = 3e-6

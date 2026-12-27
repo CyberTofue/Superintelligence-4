@@ -818,13 +818,18 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.seed)
-    rl_cfg = Config(**{**vars(cfg), "use_mtp": False})
+    ckpt_payload = torch.load(checkpoint, map_location=device, weights_only=False) if (checkpoint and os.path.exists(checkpoint)) else None
+    rl_overrides = {"use_mtp": False}
+    if isinstance(ckpt_payload, dict) and isinstance(ckpt_payload.get("config"), dict):
+        for k in ("max_seq_len", "rope_theta", "rope_scaling_factor", "rope_original_max_len", "rope_yarn_beta_fast", "rope_yarn_beta_slow"):
+            if ckpt_payload["config"].get(k) is not None:
+                rl_overrides[k] = ckpt_payload["config"][k]
+    rl_cfg = Config(**{**vars(cfg), **rl_overrides})
     model = Model(rl_cfg).to(device)
     ref_model = Model(rl_cfg).to(device)
     start_step = 0
     optimizer = build_adamw(model, lr=cfg.grpo_lr, weight_decay=0.0)
-    if checkpoint and os.path.exists(checkpoint):
-        ckpt_payload = torch.load(checkpoint, map_location=device, weights_only=False)
+    if ckpt_payload is not None:
         if isinstance(ckpt_payload, dict) and "model" in ckpt_payload:
             clean_m = {k: v for k, v in _strip_compile_prefix(ckpt_payload["model"]).items() if not k.startswith("mtp.")}
             model.load_state_dict(clean_m)
@@ -849,6 +854,7 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             ref_model.load_state_dict(model.state_dict())
     else:
         ref_model.load_state_dict(model.state_dict())
+    cfg = rl_cfg
     _sync_tied_embeddings(model)
     _sync_tied_embeddings(ref_model)
     ref_model.eval()

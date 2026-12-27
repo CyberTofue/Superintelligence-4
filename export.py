@@ -25,6 +25,10 @@ class ReasoningLMConfig(PretrainedConfig):
         max_position_embeddings=16384,
         rope_theta=1000000.0,
         rope_local_theta=10000.0,
+        rope_scaling_factor=1.0,
+        rope_original_max_len=16384,
+        rope_yarn_beta_fast=32.0,
+        rope_yarn_beta_slow=1.0,
         sliding_window=1024,
         global_attention_every=4,
         final_logit_softcapping=30.0,
@@ -46,6 +50,10 @@ class ReasoningLMConfig(PretrainedConfig):
         self.max_position_embeddings = max_position_embeddings
         self.rope_theta = rope_theta
         self.rope_local_theta = rope_local_theta
+        self.rope_scaling_factor = rope_scaling_factor
+        self.rope_original_max_len = rope_original_max_len
+        self.rope_yarn_beta_fast = rope_yarn_beta_fast
+        self.rope_yarn_beta_slow = rope_yarn_beta_slow
         self.sliding_window = sliding_window
         self.global_attention_every = global_attention_every
         self.final_logit_softcapping = final_logit_softcapping
@@ -74,6 +82,10 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
             max_seq_len=config.max_position_embeddings,
             rope_theta=config.rope_theta,
             rope_local_theta=getattr(config, "rope_local_theta", config.rope_theta),
+            rope_scaling_factor=float(getattr(config, "rope_scaling_factor", 1.0)),
+            rope_original_max_len=int(getattr(config, "rope_original_max_len", config.max_position_embeddings)),
+            rope_yarn_beta_fast=float(getattr(config, "rope_yarn_beta_fast", 32.0)),
+            rope_yarn_beta_slow=float(getattr(config, "rope_yarn_beta_slow", 1.0)),
             sliding_window=config.sliding_window,
             global_attention_every=config.global_attention_every,
             logit_softcap=config.final_logit_softcapping,
@@ -250,6 +262,10 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         "max_position_embeddings": merged["max_seq_len"],
         "rope_theta": merged["rope_theta"],
         "rope_local_theta": merged["rope_local_theta"],
+        "rope_scaling_factor": float(merged.get("rope_scaling_factor", 1.0)),
+        "rope_original_max_len": int(merged.get("rope_original_max_len", merged["max_seq_len"])),
+        "rope_yarn_beta_fast": float(merged.get("rope_yarn_beta_fast", 32.0)),
+        "rope_yarn_beta_slow": float(merged.get("rope_yarn_beta_slow", 1.0)),
         "sliding_window": merged["sliding_window"],
         "global_attention_every": merged["global_attention_every"],
         "final_logit_softcapping": merged["logit_softcap"],
@@ -370,7 +386,7 @@ def export_stage(cfg, stage: str) -> None:
 def export_latest_completed_stage(cfg=None) -> str | None:
     if cfg is None:
         cfg = Config()
-    for stage in ("grpo", "sft", "pretrain"):
+    for stage in ("grpo", "sft", "longctx", "pretrain"):
         if stage_complete(cfg, stage):
             export_stage(cfg, stage)
             return stage

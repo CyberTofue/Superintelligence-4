@@ -103,6 +103,19 @@ PHASE_2: dict[str, float] = {
     "wiki": 0.005,
 }
 
+LONGCTX_MIX: dict[str, float] = {
+    "fineweb_edu": 0.24,
+    "arxiv": 0.16,
+    "pes2o": 0.14,
+    "stackv2_edu": 0.14,
+    "cosmopedia": 0.08,
+    "algebraic": 0.06,
+    "finemath": 0.06,
+    "openwebmath": 0.04,
+    "stackexchange": 0.04,
+    "wiki": 0.04,
+}
+
 
 def _as_text(value) -> str:
     if isinstance(value, str):
@@ -506,6 +519,44 @@ def build_loader(cfg, tokenizer, start_tokens: int = 0, seed_offset: int = 0):
     return torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=0)
 
 
+class LongContextLoader(torch.utils.data.IterableDataset):
+    def __init__(self, cfg, tokenizer, start_tokens: int = 0, seed_offset: int = 0):
+        self.cfg = cfg
+        self.tokenizer = tokenizer
+        self.start_tokens = max(0, int(start_tokens))
+        self.seed_offset = int(seed_offset)
+
+    def __iter__(self):
+        remaining = max(0, int(self.cfg.total_tokens) - self.start_tokens)
+        if remaining <= 0:
+            return
+        dropped_sources.clear()
+        docs = _weighted(
+            LONGCTX_MIX,
+            seed=self.cfg.seed + 3 + self.seed_offset,
+            data_dir=self.cfg.data_dir,
+        )
+        packed = _pack(docs, self.tokenizer, self.cfg.max_seq_len, remaining)
+        bs = self.cfg.micro_batch_size
+        while True:
+            chunk = list(itertools.islice(packed, bs))
+            if len(chunk) < bs:
+                return
+            yield (torch.stack([x for x, _ in chunk]), torch.stack([y for _, y in chunk]))
+
+
+def build_longctx_loader(cfg, tokenizer, start_tokens: int = 0, seed_offset: int = 0):
+    shard_dir = os.environ.get("LONGCTX_SHARD_DIR", "").strip()
+    if shard_dir and os.path.isdir(shard_dir):
+        dataset = ShardLoader(cfg, shard_dir, seed_offset=seed_offset)
+        return _PrefetchLoader(dataset, prefetch=4, pin_memory=torch.cuda.is_available())
+    dataset = LongContextLoader(cfg, tokenizer, start_tokens=start_tokens, seed_offset=seed_offset)
+    prefetch = min(4, int(getattr(cfg, "prefetch_batches", 4)))
+    if prefetch > 0:
+        return _PrefetchLoader(dataset, prefetch=prefetch, pin_memory=torch.cuda.is_available())
+    return torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=0)
+
+
 class EvalLoader(torch.utils.data.IterableDataset):
     def __init__(self, cfg, tokenizer):
         self.cfg = cfg
@@ -513,7 +564,8 @@ class EvalLoader(torch.utils.data.IterableDataset):
 
     def __iter__(self):
         eval_steps = max(1, getattr(self.cfg, "eval_steps", 4))
-        budget = self.cfg.max_seq_len * self.cfg.micro_batch_size * eval_steps
+        eval_seq_len = min(int(self.cfg.max_seq_len), int(getattr(self.cfg, "rope_original_max_len", self.cfg.max_seq_len)))
+        budget = eval_seq_len * self.cfg.micro_batch_size * eval_steps
         docs = _weighted(
             {EVAL_SOURCE.name: 1.0},
             seed=self.cfg.seed,
@@ -521,7 +573,7 @@ class EvalLoader(torch.utils.data.IterableDataset):
             data_dir=self.cfg.data_dir,
             max_retries=3,
         )
-        packed = _pack(docs, self.tokenizer, self.cfg.max_seq_len, budget)
+        packed = _pack(docs, self.tokenizer, eval_seq_len, budget)
         while True:
             chunk = list(itertools.islice(packed, self.cfg.micro_batch_size))
             if len(chunk) < self.cfg.micro_batch_size:

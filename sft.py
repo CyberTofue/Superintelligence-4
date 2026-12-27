@@ -1100,6 +1100,7 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
         raise ValueError("Tokenizer must define pad_token_id or eos_token_id")
     rng = random.Random(cfg.seed + seed_offset + 991)
     none_prob = float(getattr(cfg, "sft_none_fraction", 0.10))
+    sft_seq_len = min(int(cfg.max_seq_len), int(getattr(cfg, "sft_max_seq_len", cfg.max_seq_len)))
     sort_pool_size = max(cfg.micro_batch_size, cfg.micro_batch_size * 16)
     pool: list[tuple[list[int], list[int]]] = []
     recent_math: list[tuple[str, str]] = []
@@ -1126,13 +1127,13 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
                 effort = _classify_messages_effort(trimmed, tok, cfg)
                 if effort is not None:
                     sys_effort = _sample_adaptive_effort(rng) if effort == "none" else effort
-                    ids, labels = format_sft_messages(trimmed, tok, cfg.max_seq_len, effort=sys_effort)
-                    if len(ids) < cfg.max_seq_len:
+                    ids, labels = format_sft_messages(trimmed, tok, sft_seq_len, effort=sys_effort)
+                    if len(ids) < sft_seq_len:
                         break
                 trimmed.pop()
                 while trimmed and trimmed[-1]["role"] != "assistant":
                     trimmed.pop()
-            if not trimmed or len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
+            if not trimmed or len(ids) < 2 or len(ids) >= sft_seq_len or not any(label != -100 for label in labels[1:]):
                 continue
         else:
             if len(question) < 280 and final_body:
@@ -1160,10 +1161,10 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
                     {"role": "user", "content": question},
                     {"role": "assistant", "content": reply},
                 ]
-                ids, labels = format_sft_messages(stitched, tok, cfg.max_seq_len, effort=sys_effort)
+                ids, labels = format_sft_messages(stitched, tok, sft_seq_len, effort=sys_effort)
             else:
-                ids, labels = format_sft_example(question, reply, tok, cfg.max_seq_len, effort=sys_effort)
-            if len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
+                ids, labels = format_sft_example(question, reply, tok, sft_seq_len, effort=sys_effort)
+            if len(ids) < 2 or len(ids) >= sft_seq_len or not any(label != -100 for label in labels[1:]):
                 continue
         pool.append((ids, labels))
         if len(pool) >= sort_pool_size:
@@ -1171,13 +1172,13 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
             batches = [pool[i : i + cfg.micro_batch_size] for i in range(0, len(pool), cfg.micro_batch_size)]
             rng.shuffle(batches)
             for batch in batches:
-                yield _pack_sft_batch([p[0] for p in batch], [p[1] for p in batch], pad_id, cfg.max_seq_len)
+                yield _pack_sft_batch([p[0] for p in batch], [p[1] for p in batch], pad_id, sft_seq_len)
             pool = []
     if pool:
         pool.sort(key=lambda pair: len(pair[0]))
         for i in range(0, len(pool), cfg.micro_batch_size):
             batch = pool[i : i + cfg.micro_batch_size]
-            yield _pack_sft_batch([p[0] for p in batch], [p[1] for p in batch], pad_id, cfg.max_seq_len)
+            yield _pack_sft_batch([p[0] for p in batch], [p[1] for p in batch], pad_id, sft_seq_len)
 
 
 @torch.no_grad()
@@ -1260,12 +1261,17 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.seed)
-    sft_cfg = Config(**{**vars(cfg), "use_mtp": False})
+    ckpt = torch.load(checkpoint, map_location=device, weights_only=False) if (checkpoint and os.path.exists(checkpoint)) else None
+    sft_overrides = {"use_mtp": False}
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("config"), dict):
+        for k in ("max_seq_len", "rope_theta", "rope_scaling_factor", "rope_original_max_len", "rope_yarn_beta_fast", "rope_yarn_beta_slow"):
+            if ckpt["config"].get(k) is not None:
+                sft_overrides[k] = ckpt["config"][k]
+    sft_cfg = Config(**{**vars(cfg), **sft_overrides})
     model = Model(sft_cfg).to(device)
     optimizer = build_adamw(model, lr=cfg.sft_lr, weight_decay=0.0)
     start_step, tokens_seen = 0, 0
-    if checkpoint and os.path.exists(checkpoint):
-        ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
+    if ckpt is not None:
         if isinstance(ckpt, dict) and "model" in ckpt:
             clean = {k: v for k, v in _strip_compile_prefix(ckpt["model"]).items() if not k.startswith("mtp.")}
             model.load_state_dict(clean)
@@ -1285,6 +1291,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                         torch.cuda.set_rng_state(cuda_states[0])
         else:
             load_model_checkpoint(checkpoint, model, device)
+    cfg = sft_cfg
     start_tokens = tokens_seen
     total_steps = max(1, cfg.sft_steps)
     warmup_steps = min(cfg.sft_warmup_steps, total_steps)
@@ -1490,6 +1497,8 @@ if __name__ == "__main__":
         checkpoint = sys.argv[1]
     else:
         latest_sft, _, _ = stage_paths(cfg, "sft")
-        handoff = stage_handoff_path(cfg, "pretrain")
+        lc_handoff = stage_handoff_path(cfg, "longctx")
+        pt_handoff = stage_handoff_path(cfg, "pretrain")
+        handoff = lc_handoff if (getattr(cfg, "longctx_enabled", True) and os.path.exists(lc_handoff)) else pt_handoff
         checkpoint = latest_sft if os.path.exists(latest_sft) else (handoff if os.path.exists(handoff) else cfg.resume_path)
     train_sft(cfg, load_tokenizer(max_vocab=cfg.vocab_size, data_dir=cfg.data_dir), checkpoint=checkpoint)
