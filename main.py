@@ -79,12 +79,19 @@ def main():
         checkpoint = latest_opd if os.path.exists(latest_opd) else stage_handoff_path(cfg, "sft")
         train_opd(cfg, tokenizer, device, checkpoint=checkpoint)
 
+    if is_ddp:
+        dist.barrier()
+
     pre_grpo_stage = "opd" if opd_active else "sft"
-    if is_main and stage_complete(cfg, pre_grpo_stage) and not stage_complete(cfg, "grpo"):
-        print("Stage: grpo")
+    if stage_complete(cfg, pre_grpo_stage) and not stage_complete(cfg, "grpo"):
+        if is_main:
+            print("Stage: grpo")
         latest_grpo, _, _ = stage_paths(cfg, "grpo")
         checkpoint = latest_grpo if os.path.exists(latest_grpo) else stage_handoff_path(cfg, pre_grpo_stage)
         train_grpo(cfg, tokenizer, device, checkpoint=checkpoint)
+
+    if is_ddp:
+        dist.barrier()
 
     if is_main and stage_complete(cfg, "grpo"):
         print("Stage: done (grpo checkpoint exists)")

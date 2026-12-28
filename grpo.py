@@ -4,6 +4,7 @@ import random
 import re
 import time
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from datasets import load_dataset
 from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
@@ -11,7 +12,7 @@ from config import Config
 from data import Source, stream_source
 from model import Model
 from sft import _extract_tools_list, _parse_json_or_literal, effort_system_prompt, format_tools_system_block
-from train import _lr_multiplier, _strip_compile_prefix, build_adamw, evaluate as evaluate_lm, load_model_checkpoint
+from train import _dist_info, _lr_multiplier, _strip_compile_prefix, build_adamw, evaluate as evaluate_lm, load_model_checkpoint
 
 MATH_CONFIGS = (
     "algebra",
@@ -830,8 +831,19 @@ def save_grpo_checkpoint(path: str, step: int, model: Model, ref_model: Model, o
 
 
 def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint: str | None = None) -> Model:
+    rank, world, local_rank, is_ddp = _dist_info()
+    is_main = rank == 0
     if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            if is_ddp:
+                torch.cuda.set_device(local_rank)
+                device = torch.device(f"cuda:{local_rank}")
+            else:
+                device = torch.device("cuda")
+        else:
+            device = torch.device("cpu")
+    elif is_ddp and device.type == "cuda":
+        torch.cuda.set_device(local_rank)
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.seed)
@@ -876,10 +888,13 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     ref_model.eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
+    if is_ddp:
+        torch.manual_seed(cfg.seed + rank * 1009)
     total_steps = max(1, cfg.grpo_steps)
     if start_step >= total_steps:
-        status = read_status(cfg, "grpo")
-        save_status(cfg, "grpo", complete=True, step=start_step, metric_name=status.get("metric_name", "val_acc"), latest_metric=status.get("latest_metric"), best_metric=status.get("best_metric"))
+        if is_main:
+            status = read_status(cfg, "grpo")
+            save_status(cfg, "grpo", complete=True, step=start_step, metric_name=status.get("metric_name", "val_acc"), latest_metric=status.get("latest_metric"), best_metric=status.get("best_metric"))
         return model
     warmup_steps = min(cfg.grpo_warmup_steps, total_steps)
     min_ratio = cfg.grpo_min_lr / cfg.grpo_lr if cfg.grpo_lr > 0 else 1.0
@@ -891,16 +906,17 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     max_resample_factor = max(1, getattr(cfg, "grpo_max_resample_factor", 4))
     eval_interval = getattr(cfg, "grpo_eval_interval", 25)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    stream_epoch = start_step
+    stream_epoch = start_step + rank * 100_003
     prompt_iter = iter(_prompt_stream(cfg, seed_offset=stream_epoch))
-    effort_rng = random.Random(cfg.seed + start_step + 77)
+    effort_rng = random.Random(cfg.seed + start_step + 77 + rank * 997)
     max_prompt = max(1, cfg.max_seq_len - min(cfg.grpo_max_new_tokens, cfg.max_seq_len - 1))
     save_interval = getattr(cfg, "grpo_save_interval", 0)
     latest_path, best_path, _ = stage_paths(cfg, "grpo")
-    status = read_status(cfg, "grpo")
+    status = read_status(cfg, "grpo") if is_main else {}
     best_metric = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
     latest_metric = status.get("latest_metric") if isinstance(status.get("latest_metric"), (int, float)) else None
     metric_name = status.get("metric_name")
+    local_target = max(1, (cfg.grpo_prompts_per_step + world - 1) // world) if is_ddp else cfg.grpo_prompts_per_step
     start = time.time()
     model.train()
     saved_final = False
@@ -914,10 +930,10 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
         reward_count = 0
         loss_sum = 0.0
         active_groups = []
-        max_attempts = cfg.grpo_prompts_per_step * max_resample_factor
-        rollout_prompts = max(1, int(getattr(cfg, "grpo_rollout_prompts", cfg.grpo_prompts_per_step)))
+        max_attempts = local_target * max_resample_factor
+        rollout_prompts = max(1, int(getattr(cfg, "grpo_rollout_prompts", local_target)))
         attempts_used = 0
-        while len(active_groups) < cfg.grpo_prompts_per_step and attempts_used < max_attempts:
+        while len(active_groups) < local_target and attempts_used < max_attempts:
             batch_p = min(rollout_prompts, max_attempts - attempts_used)
             candidates = []
             for _ in range(batch_p):
@@ -947,7 +963,7 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                     prompt_ids = prompt_ids[-max_prompt:]
                 candidates.append((prompt_ids, answer, effort))
             attempts_used += len(candidates)
-            needed = cfg.grpo_prompts_per_step - len(active_groups)
+            needed = local_target - len(active_groups)
             accepted, b_rsum, b_rcnt = _score_candidate_batch(
                 model, ref_model, tok, candidates, needed, cfg, device
             )
@@ -955,60 +971,81 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             reward_count += b_rcnt
             active_groups.extend(accepted)
         total_tokens = sum(int(old_logp.numel()) for _, rollouts, _ in active_groups for _, old_logp, _, _, _ in rollouts)
-        total_seqs = sum(len(rollouts) for _, rollouts, _ in active_groups)
-        if total_tokens > 0 and total_seqs > 0:
-            for prompt_ids, rollouts, advantages in active_groups:
-                comp_list = [r[0] for r in rollouts]
-                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    new_logps = _completion_logprobs_batch(model, prompt_ids, comp_list, device)
-                    group_loss = torch.zeros((), dtype=torch.float32, device=device)
-                    for new_logp, (_, old_logp, ref_logp, _, _), adv in zip(new_logps, rollouts, advantages):
-                        if new_logp.numel() == 0:
-                            continue
-                        adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
-                        kl_tok = _kl_k3(new_logp, ref_logp)
-                        if loss_type == "sapo":
-                            ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
-                            tau = tau_pos if adv >= 0.0 else tau_neg
-                            pg_tok = -(4.0 / tau) * torch.sigmoid(tau * (ratio - 1.0)) * adv_t
-                            seq_loss = pg_tok.mean() + cfg.grpo_kl_coef * kl_tok.mean()
-                            loss_piece = seq_loss / total_seqs
-                            loss_sum += float(seq_loss.item())
-                        elif loss_type == "gspo":
-                            seq_ratio = torch.exp((new_logp - old_logp).mean().clamp(min=-20.0, max=20.0))
-                            pg_seq = -torch.min(
-                                seq_ratio * adv_t,
-                                torch.clamp(seq_ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv_t,
-                            )
-                            seq_loss = pg_seq + cfg.grpo_kl_coef * kl_tok.mean()
-                            loss_piece = seq_loss / total_seqs
-                            loss_sum += float(seq_loss.item())
-                        else:
-                            ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
-                            pg_tok = -torch.min(
-                                ratio * adv_t,
-                                torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv_t,
-                            )
-                            seq_loss = pg_tok.mean() + cfg.grpo_kl_coef * kl_tok.mean()
-                            loss_piece = seq_loss / total_seqs
-                            loss_sum += float(seq_loss.item())
-                        group_loss = group_loss + loss_piece
-                if group_loss.requires_grad:
-                    group_loss.backward()
+        local_seqs = sum(len(rollouts) for _, rollouts, _ in active_groups)
+        if is_ddp:
+            seq_t = torch.tensor([float(local_seqs)], device=device, dtype=torch.float64)
+            dist.all_reduce(seq_t, op=dist.ReduceOp.SUM)
+            global_seqs = int(seq_t.item())
+        else:
+            global_seqs = local_seqs
+        if global_seqs > 0:
+            if total_tokens > 0 and local_seqs > 0:
+                for prompt_ids, rollouts, advantages in active_groups:
+                    comp_list = [r[0] for r in rollouts]
+                    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                        new_logps = _completion_logprobs_batch(model, prompt_ids, comp_list, device)
+                        group_loss = torch.zeros((), dtype=torch.float32, device=device)
+                        for new_logp, (_, old_logp, ref_logp, _, _), adv in zip(new_logps, rollouts, advantages):
+                            if new_logp.numel() == 0:
+                                continue
+                            adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
+                            kl_tok = _kl_k3(new_logp, ref_logp)
+                            if loss_type == "sapo":
+                                ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
+                                tau = tau_pos if adv >= 0.0 else tau_neg
+                                pg_tok = -(4.0 / tau) * torch.sigmoid(tau * (ratio - 1.0)) * adv_t
+                                seq_loss = pg_tok.mean() + cfg.grpo_kl_coef * kl_tok.mean()
+                                loss_piece = seq_loss / global_seqs
+                                loss_sum += float(seq_loss.item())
+                            elif loss_type == "gspo":
+                                seq_ratio = torch.exp((new_logp - old_logp).mean().clamp(min=-20.0, max=20.0))
+                                pg_seq = -torch.min(
+                                    seq_ratio * adv_t,
+                                    torch.clamp(seq_ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv_t,
+                                )
+                                seq_loss = pg_seq + cfg.grpo_kl_coef * kl_tok.mean()
+                                loss_piece = seq_loss / global_seqs
+                                loss_sum += float(seq_loss.item())
+                            else:
+                                ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
+                                pg_tok = -torch.min(
+                                    ratio * adv_t,
+                                    torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv_t,
+                                )
+                                seq_loss = pg_tok.mean() + cfg.grpo_kl_coef * kl_tok.mean()
+                                loss_piece = seq_loss / global_seqs
+                                loss_sum += float(seq_loss.item())
+                            group_loss = group_loss + loss_piece
+                    if group_loss.requires_grad:
+                        group_loss.backward()
+            if is_ddp:
+                for p in model.parameters():
+                    if p.requires_grad:
+                        if p.grad is None:
+                            p.grad = torch.zeros_like(p)
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimizer.step()
         last_completed = step
-        avg_reward = reward_sum / max(1, reward_count)
-        avg_loss = loss_sum / max(1, total_seqs)
+        if is_ddp:
+            stats = torch.tensor([reward_sum, float(reward_count), loss_sum, float(len(active_groups))], device=device, dtype=torch.float64)
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+            g_rsum, g_rcnt, g_lsum, g_groups = float(stats[0].item()), int(stats[1].item()), float(stats[2].item()), int(stats[3].item())
+        else:
+            g_rsum, g_rcnt, g_lsum, g_groups = reward_sum, reward_count, loss_sum, len(active_groups)
+        avg_reward = g_rsum / max(1, g_rcnt)
+        avg_loss = g_lsum / max(1, global_seqs)
         metrics = {"reward": avg_reward, "loss": avg_loss}
-        if step == 1 or step % cfg.log_interval == 0 or step == total_steps:
+        if is_main and (step == 1 or step % cfg.log_interval == 0 or step == total_steps):
             elapsed = max(time.time() - start, 1e-9)
             print(
                 f"grpo step {step}/{total_steps} | reward {avg_reward:.4f} | "
-                f"loss {avg_loss:.4f} | groups {len(active_groups)}/{cfg.grpo_prompts_per_step} | "
+                f"loss {avg_loss:.4f} | groups {g_groups}/{local_target * world} | "
                 f"lr {optimizer.param_groups[0]['lr']:.2e} | {elapsed:.1f}s"
             )
-        if eval_interval > 0 and (step % eval_interval == 0 or step == total_steps):
+        need_eval = eval_interval > 0 and (step % eval_interval == 0 or step == total_steps)
+        need_save = (save_interval > 0 and step % save_interval == 0 and step != total_steps) or step == total_steps
+        if is_main and need_eval:
             val_acc, eval_scores = evaluate_grpo(model, cfg, tok, device)
             if val_acc == val_acc:
                 parts = [f"val_acc {val_acc:.4f}"] + [f"{k} {v:.4f}" for k, v in sorted(eval_scores.items())]
@@ -1036,10 +1073,10 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             finally:
                 if was_tr:
                     model.train()
-        if save_interval > 0 and step % save_interval == 0 and step != total_steps:
+        if is_main and save_interval > 0 and step % save_interval == 0 and step != total_steps:
             save_grpo_checkpoint(latest_path, step, model, ref_model, optimizer, cfg, complete=False, metrics=metrics)
             save_status(cfg, "grpo", complete=False, step=step, metric_name=metric_name or "reward", latest_metric=latest_metric if latest_metric is not None else avg_reward, best_metric=best_metric)
-        if step == total_steps:
+        if is_main and step == total_steps:
             if best_metric is None:
                 metric_name = "reward"
                 latest_metric = avg_reward
@@ -1050,7 +1087,9 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             save_grpo_checkpoint(latest_path, step, model, ref_model, optimizer, cfg, complete=True, metrics=metrics)
             save_status(cfg, "grpo", complete=True, step=step, metric_name=metric_name or "reward", latest_metric=latest_metric, best_metric=best_metric)
             saved_final = True
-    if not saved_final:
+        if is_ddp and (need_eval or need_save):
+            dist.barrier()
+    if is_main and not saved_final:
         metrics = {"reward": latest_metric if latest_metric is not None else 0.0}
         save_grpo_checkpoint(latest_path, last_completed, model, ref_model, optimizer, cfg, complete=False, metrics=metrics)
         save_status(cfg, "grpo", complete=False, step=last_completed, metric_name=metric_name or "reward", latest_metric=latest_metric, best_metric=best_metric)
@@ -1070,3 +1109,5 @@ if __name__ == "__main__":
         handoff = opd_handoff if (getattr(cfg, "opd_teacher_model", None) and os.path.exists(opd_handoff)) else sft_handoff
         checkpoint = latest_grpo if os.path.exists(latest_grpo) else (handoff if os.path.exists(handoff) else cfg.resume_path)
     train_grpo(cfg, load_tokenizer(max_vocab=cfg.vocab_size, data_dir=cfg.data_dir), checkpoint=checkpoint)
+    if dist.is_initialized():
+        dist.destroy_process_group()
