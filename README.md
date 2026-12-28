@@ -38,7 +38,7 @@
 - Native KV-cache support for fast generation and RL rollouts
 - Final logit soft-capping (30.0)
 - NorMuon (neuron-wise normalized) with Polar Switch (PS2-55) orthogonalization and Cautious Weight Decay + fused AdamW and a `1-sqrt` WSD schedule
-- Native single-GPU and multi-GPU / multi-node DDP (`torchrun`) support for pretraining, long-context extension, and SFT
+- Native single-GPU and multi-GPU / multi-node DDP (`torchrun`) support for pretraining, long-context extension, SFT, and GRPO (plus multi-GPU `device_map="auto"` teacher sharding for OPD)
 
 ## Training Pipeline
 
@@ -92,7 +92,7 @@ Pass OpenAI-style `tools=[...]` and `reasoning={"effort": "medium"}` directly to
 | `train.py` | Pretraining, NorMuon Polar Switch + CWD, `1-sqrt` WSD, DDP, evaluation, and sampling |
 | `sft.py` | Single-GPU / DDP Adaptive Thinking effort-bucketed CoT, multi-turn chat, and tool-calling SFT |
 | `opd.py` | Reverse-KL on-policy distillation (token-level & cross-tokenizer sequence-level) |
-| `grpo.py` | Budget-aware SAPO + Dr. GRPO + DAPO math and tool-calling RL |
+| `grpo.py` | Single-GPU / DDP budget-aware SAPO + Dr. GRPO + DAPO math and tool-calling RL |
 | `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
 | `export.py` | Hugging Face export |
 
@@ -119,7 +119,7 @@ Run on a single GPU:
 python main.py
 ```
 
-Run multi-GPU pretraining with DDP:
+Run multi-GPU training (all stages) with DDP:
 
 ```bash
 torchrun --nproc_per_node=8 main.py
