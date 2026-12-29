@@ -15,7 +15,7 @@ from checkpoints import build_payload, read_status, save_payload, save_status, s
 from config import Config
 from data import Source, _as_text, stream_source
 from model import Model, _HAS_FLEX_ATTENTION, build_flex_masks
-from train import _dist_info, _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
+from train import _chunked_ce_and_acc, _dist_info, _lr_multiplier, _strip_compile_prefix, build_adamw, load_model_checkpoint
 
 EFFORT_LEVELS = ("none", "low", "medium", "high")
 _SFT_MATH_CONFIGS = (
@@ -1351,19 +1351,26 @@ def evaluate_sft(model: Model, cfg: Config, tok, device: torch.device) -> tuple[
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                logits = model(xb)
-                shift_logits = logits[:, :-1, :].contiguous()
-                shift_labels = yb[:, 1:].contiguous()
-                loss = F.cross_entropy(
-                    shift_logits.view(-1, shift_logits.size(-1)),
-                    shift_labels.view(-1),
-                    ignore_index=-100,
-                    reduction="sum",
-                )
-            mask = shift_labels != -100
-            total_loss += loss.item()
-            total_correct += int(((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum().item())
-            total_tokens += int(mask.sum().item())
+                if xb.shape[1] > 2048 or int(getattr(model.cfg, "vocab_size", 32064)) > 65535:
+                    hidden = model(xb, return_hidden=True)
+                    chunk_mean, corr_c, tok_c = _chunked_ce_and_acc(model, hidden[:, :-1, :], yb[:, 1:])
+                    total_loss += float(chunk_mean.item()) * tok_c
+                    total_correct += corr_c
+                    total_tokens += tok_c
+                else:
+                    logits = model(xb)
+                    shift_logits = logits[:, :-1, :].contiguous()
+                    shift_labels = yb[:, 1:].contiguous()
+                    loss = F.cross_entropy(
+                        shift_logits.view(-1, shift_logits.size(-1)),
+                        shift_labels.view(-1),
+                        ignore_index=-100,
+                        reduction="sum",
+                    )
+                    mask = shift_labels != -100
+                    total_loss += loss.item()
+                    total_correct += int(((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum().item())
+                    total_tokens += int(mask.sum().item())
             batches_done += 1
             if batches_done >= max_batches:
                 break
@@ -1465,7 +1472,9 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                 print(f"[sft] torch.compile skipped: {type(exc).__name__}: {exc}")
             train_model = raw_model
             use_compile = False
-    if is_ddp:
+    use_chunked_sft = int(getattr(cfg, "vocab_size", 32064)) > 65535 or int(getattr(cfg, "sft_max_seq_len", cfg.max_seq_len)) > 4096
+    use_chunked_ddp = is_ddp and use_chunked_sft
+    if is_ddp and not use_chunked_ddp:
         ddp_kwargs = {"device_ids": [local_rank]} if device.type == "cuda" else {}
         train_model = DDP(train_model, **ddp_kwargs)
     use_flex = use_compile and _HAS_FLEX_ATTENTION
@@ -1476,6 +1485,17 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     start = time.time()
 
     def _run_sft_micro(m, xb_in: torch.Tensor, yb_in: torch.Tensor, b_masks, accum_steps: int, sync_final: bool) -> tuple[float, int, int]:
+        if use_chunked_sft:
+            sync_ctx = m.no_sync() if (is_ddp and not use_chunked_ddp and not sync_final) else contextlib.nullcontext()
+            with sync_ctx:
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    hidden = m(xb_in, block_masks=b_masks, return_hidden=True) if b_masks is not None else m(xb_in, return_hidden=True)
+                    raw_loss, correct, n_toks = _chunked_ce_and_acc(raw_model, hidden[:, :-1, :], yb_in[:, 1:])
+                    loss = raw_loss / accum_steps
+                loss.backward()
+            loss_val = float(raw_loss.item())
+            del hidden, raw_loss, loss
+            return loss_val, correct, n_toks
         chunk_size = xb_in.shape[0]
         if b_masks is None and cfg.sliding_window > 0 and xb_in.shape[1] > cfg.sliding_window and chunk_size > 4:
             chunk_size = 4
@@ -1573,7 +1593,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                     use_compile = False
                     use_flex = False
                     flex_cache.clear()
-                    train_model = DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None) if is_ddp else raw_model
+                    train_model = DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None) if (is_ddp and not use_chunked_ddp) else raw_model
                     optimizer.zero_grad(set_to_none=True)
                     if device.type == "cuda":
                         torch.cuda.empty_cache()
@@ -1591,6 +1611,13 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
             for p in raw_model.parameters():
                 if p.grad is not None:
                     p.grad.mul_(scale)
+        if use_chunked_ddp:
+            for p in raw_model.parameters():
+                if p.requires_grad:
+                    if p.grad is None:
+                        p.grad = torch.zeros_like(p)
+                    dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                    p.grad.div_(world)
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip)
         optimizer.step()
         if is_ddp:

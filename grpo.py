@@ -554,7 +554,7 @@ def _kl_k3(new_logp: torch.Tensor, ref_logp: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[int], answer: str, effort: str, cfg: Config, device: torch.device):
+def _rollouts_for_prompt(model: Model, ref_model: Model | None, tok, prompt_ids: list[int], answer: str, effort: str, cfg: Config, device: torch.device):
     was_training = model.training
     model.eval()
     target_budget = _effort_budget(cfg, effort)
@@ -571,7 +571,7 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
         return []
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
         old_logps = _completion_logprobs_batch(model, prompt_ids, non_empty, device)
-        ref_logps = _completion_logprobs_batch(ref_model, prompt_ids, non_empty, device)
+        ref_logps = _completion_logprobs_batch(ref_model, prompt_ids, non_empty, device) if ref_model is not None else old_logps
     rollouts = []
     for comp_ids, old_logp, ref_logp in zip(non_empty, old_logps, ref_logps):
         if old_logp.numel() == 0 or ref_logp.numel() == 0:
@@ -594,7 +594,7 @@ def _rollouts_for_prompt(model: Model, ref_model: Model, tok, prompt_ids: list[i
 @torch.no_grad()
 def _score_candidate_batch(
     model: Model,
-    ref_model: Model,
+    ref_model: Model | None,
     tok,
     candidates: list[tuple[list[int], str, str]],
     needed: int,
@@ -660,7 +660,7 @@ def _score_candidate_batch(
         comp_only = [s[0] for s in kept]
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
             old_logps = _completion_logprobs_batch(model, prompt_ids, comp_only, device)
-            ref_logps = _completion_logprobs_batch(ref_model, prompt_ids, comp_only, device)
+            ref_logps = _completion_logprobs_batch(ref_model, prompt_ids, comp_only, device) if ref_model is not None else old_logps
         rollouts = []
         for (comp_ids, reward, is_correct, _), old_logp, ref_logp in zip(kept, old_logps, ref_logps):
             if old_logp.numel() == 0 or ref_logp.numel() == 0:
@@ -838,14 +838,15 @@ def evaluate_grpo(model: Model, cfg: Config, tok, device: torch.device) -> tuple
     return sum(acc_vals) / len(acc_vals), scores
 
 
-def save_grpo_checkpoint(path: str, step: int, model: Model, ref_model: Model, optimizer: torch.optim.Optimizer, cfg: Config, *, complete: bool = False, metrics: dict | None = None) -> None:
-    payload = build_payload(
-        cfg, "grpo", step, model, complete=complete, metrics=metrics,
-        ref_model=ref_model.state_dict(),
+def save_grpo_checkpoint(path: str, step: int, model: Model, ref_model: Model | None, optimizer: torch.optim.Optimizer, cfg: Config, *, complete: bool = False, metrics: dict | None = None) -> None:
+    extra = dict(
         optimizer=optimizer.state_dict(),
         rng_torch=torch.get_rng_state(),
         rng_cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
     )
+    if ref_model is not None:
+        extra["ref_model"] = ref_model.state_dict()
+    payload = build_payload(cfg, "grpo", step, model, complete=complete, metrics=metrics, **extra)
     save_payload(path, payload)
 
 
@@ -872,18 +873,23 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
         for k in ("max_seq_len", "rope_theta", "rope_scaling_factor", "rope_original_max_len", "rope_yarn_beta_fast", "rope_yarn_beta_slow"):
             if hasattr(cfg, k) and ckpt_payload["config"].get(k) is not None:
                 rl_overrides[k] = ckpt_payload["config"][k]
+    use_ref = float(getattr(cfg, "grpo_kl_coef", 0.0)) > 0.0
     rl_cfg = Config(**{**vars(cfg), **rl_overrides})
     model = Model(rl_cfg).to(device)
-    ref_model = Model(rl_cfg).to(device)
+    ref_model = Model(rl_cfg).to(device) if use_ref else None
     start_step = 0
     optimizer = build_adamw(model, lr=cfg.grpo_lr, weight_decay=0.0)
     if ckpt_payload is not None:
         if isinstance(ckpt_payload, dict) and "model" in ckpt_payload:
             clean_m = {k: v for k, v in _strip_compile_prefix(ckpt_payload["model"]).items() if not k.startswith("mtp.")}
             model.load_state_dict(clean_m)
-            if ckpt_payload.get("stage") == "grpo" and "ref_model" in ckpt_payload and "optimizer" in ckpt_payload:
-                clean_r = {k: v for k, v in _strip_compile_prefix(ckpt_payload["ref_model"]).items() if not k.startswith("mtp.")}
-                ref_model.load_state_dict(clean_r)
+            if ckpt_payload.get("stage") == "grpo" and "optimizer" in ckpt_payload:
+                if ref_model is not None:
+                    if "ref_model" in ckpt_payload:
+                        clean_r = {k: v for k, v in _strip_compile_prefix(ckpt_payload["ref_model"]).items() if not k.startswith("mtp.")}
+                        ref_model.load_state_dict(clean_r)
+                    else:
+                        ref_model.load_state_dict(model.state_dict())
                 optimizer.load_state_dict(ckpt_payload["optimizer"])
                 start_step = int(ckpt_payload.get("step", 0))
                 if "rng_torch" in ckpt_payload:
@@ -894,19 +900,21 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                         torch.cuda.set_rng_state_all(cuda_states)
                     elif cuda_states:
                         torch.cuda.set_rng_state(cuda_states[0])
-            else:
+            elif ref_model is not None:
                 ref_model.load_state_dict(model.state_dict())
         else:
             load_model_checkpoint(checkpoint, model, device)
-            ref_model.load_state_dict(model.state_dict())
-    else:
+            if ref_model is not None:
+                ref_model.load_state_dict(model.state_dict())
+    elif ref_model is not None:
         ref_model.load_state_dict(model.state_dict())
     cfg = rl_cfg
     _sync_tied_embeddings(model)
-    _sync_tied_embeddings(ref_model)
-    ref_model.eval()
-    for p in ref_model.parameters():
-        p.requires_grad_(False)
+    if ref_model is not None:
+        _sync_tied_embeddings(ref_model)
+        ref_model.eval()
+        for p in ref_model.parameters():
+            p.requires_grad_(False)
     if is_ddp:
         torch.manual_seed(cfg.seed + rank * 1009)
     total_steps = max(1, cfg.grpo_steps)
@@ -1011,7 +1019,7 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                             if n_tok == 0:
                                 continue
                             adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
-                            kl_tok = _kl_k3(new_logp, ref_logp)
+                            kl_tok = _kl_k3(new_logp, ref_logp) if use_ref else torch.zeros_like(new_logp)
                             if loss_type == "sapo":
                                 ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
                                 tau = tau_pos if adv >= 0.0 else tau_neg

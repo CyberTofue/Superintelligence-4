@@ -294,7 +294,7 @@ def save_opd_checkpoint(
     path: str,
     step: int,
     model: Model,
-    ref_model: Model,
+    ref_model: Model | None,
     optimizer: torch.optim.Optimizer,
     cfg: Config,
     *,
@@ -302,6 +302,13 @@ def save_opd_checkpoint(
     complete: bool = False,
     metrics: dict | None = None,
 ) -> None:
+    extra = dict(
+        optimizer=optimizer.state_dict(),
+        rng_torch=torch.get_rng_state(),
+        rng_cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+    )
+    if ref_model is not None:
+        extra["ref_model"] = ref_model.state_dict()
     payload = build_payload(
         cfg,
         stage,
@@ -309,10 +316,7 @@ def save_opd_checkpoint(
         model,
         complete=complete,
         metrics=metrics,
-        ref_model=ref_model.state_dict(),
-        optimizer=optimizer.state_dict(),
-        rng_torch=torch.get_rng_state(),
-        rng_cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        **extra,
     )
     save_payload(path, payload)
 
@@ -353,9 +357,11 @@ def train_opd(
         for k in ("max_seq_len", "rope_theta", "rope_scaling_factor", "rope_original_max_len", "rope_yarn_beta_fast", "rope_yarn_beta_slow"):
             if hasattr(cfg, k) and ckpt_payload["config"].get(k) is not None:
                 opd_overrides[k] = ckpt_payload["config"][k]
+    kl_coef = float(getattr(cfg, "opd_kl_coef", 0.0))
+    use_ref = kl_coef > 0.0
     opd_cfg = Config(**{**vars(cfg), **opd_overrides})
     model = Model(opd_cfg).to(device)
-    ref_model = Model(opd_cfg).to(device)
+    ref_model = Model(opd_cfg).to(device) if use_ref else None
     optimizer = build_adamw(model, lr=float(getattr(cfg, "opd_lr", 8e-6)), weight_decay=0.0)
     start_step = 0
 
@@ -363,9 +369,13 @@ def train_opd(
         if isinstance(ckpt_payload, dict) and "model" in ckpt_payload:
             clean_m = {k: v for k, v in _strip_compile_prefix(ckpt_payload["model"]).items() if not k.startswith("mtp.")}
             model.load_state_dict(clean_m)
-            if ckpt_payload.get("stage") == "opd" and "ref_model" in ckpt_payload and "optimizer" in ckpt_payload:
-                clean_r = {k: v for k, v in _strip_compile_prefix(ckpt_payload["ref_model"]).items() if not k.startswith("mtp.")}
-                ref_model.load_state_dict(clean_r)
+            if ckpt_payload.get("stage") == "opd" and "optimizer" in ckpt_payload:
+                if ref_model is not None:
+                    if "ref_model" in ckpt_payload:
+                        clean_r = {k: v for k, v in _strip_compile_prefix(ckpt_payload["ref_model"]).items() if not k.startswith("mtp.")}
+                        ref_model.load_state_dict(clean_r)
+                    else:
+                        ref_model.load_state_dict(model.state_dict())
                 optimizer.load_state_dict(ckpt_payload["optimizer"])
                 start_step = int(ckpt_payload.get("step", 0))
                 if "rng_torch" in ckpt_payload:
@@ -376,19 +386,21 @@ def train_opd(
                         torch.cuda.set_rng_state_all(cuda_states)
                     elif cuda_states:
                         torch.cuda.set_rng_state(cuda_states[0])
-            else:
+            elif ref_model is not None:
                 ref_model.load_state_dict(model.state_dict())
         else:
             load_model_checkpoint(checkpoint, model, device)
-            ref_model.load_state_dict(model.state_dict())
-    else:
+            if ref_model is not None:
+                ref_model.load_state_dict(model.state_dict())
+    elif ref_model is not None:
         ref_model.load_state_dict(model.state_dict())
 
     _sync_tied_embeddings(model)
-    _sync_tied_embeddings(ref_model)
-    ref_model.eval()
-    for p in ref_model.parameters():
-        p.requires_grad_(False)
+    if ref_model is not None:
+        _sync_tied_embeddings(ref_model)
+        ref_model.eval()
+        for p in ref_model.parameters():
+            p.requires_grad_(False)
     if is_ddp:
         torch.manual_seed(cfg.seed + 2048 + rank * 1009)
 
@@ -431,7 +443,6 @@ def train_opd(
     opd_lr = float(getattr(cfg, "opd_lr", 5e-6))
     opd_min_lr = float(getattr(cfg, "opd_min_lr", 5e-7))
     warmup_steps = min(int(getattr(cfg, "opd_warmup_steps", 50)), total_steps)
-    kl_coef = float(getattr(cfg, "opd_kl_coef", 0.01))
     adv_clip = float(getattr(cfg, "opd_adv_clip", 5.0))
     max_new = max(16, int(getattr(cfg, "opd_max_new_tokens", 1024)))
     temperature = float(getattr(cfg, "opd_temperature", 0.85))
@@ -514,7 +525,10 @@ def train_opd(
                     with torch.no_grad():
                         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                             old_logps = [lp.detach() for lp in _completion_logprobs_batch(model, prompt_ids, comp_list, device)]
-                            ref_logps = [lp.detach() for lp in _completion_logprobs_batch(ref_model, prompt_ids, comp_list, device)]
+                            if ref_model is not None:
+                                ref_logps = [lp.detach() for lp in _completion_logprobs_batch(ref_model, prompt_ids, comp_list, device)]
+                            else:
+                                ref_logps = old_logps
                         if aligned_tok:
                             teacher_logps = _teacher_token_logprobs_aligned(teacher_model, prompt_ids, comp_list, device, use_bf16)
                             seq_advs = None
@@ -537,7 +551,7 @@ def train_opd(
                             n_tok = int(new_lp.numel())
                             if n_tok == 0:
                                 continue
-                            kl_tok = _kl_k3(new_lp, ref_lp)
+                            kl_tok = _kl_k3(new_lp, ref_lp) if use_ref else torch.zeros_like(new_lp)
                             ratio = torch.exp((new_lp - old_lp).clamp(min=-20.0, max=20.0))
                             if dense_tok and teacher_logps is not None:
                                 t_lp = teacher_logps[idx_c][:n_tok]
