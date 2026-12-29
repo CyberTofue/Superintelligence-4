@@ -31,6 +31,16 @@ def _tokenizers_compatible(student_tok, teacher_tok) -> bool:
         return False
 
 
+def _supports_span_projection(student_tok, teacher_tok) -> bool:
+    if not hasattr(student_tok, "batch_decode") or not bool(getattr(teacher_tok, "is_fast", False)):
+        return False
+    try:
+        enc = teacher_tok("x", add_special_tokens=False, return_offsets_mapping=True)
+        return hasattr(enc, "offset_mapping") and len(enc.offset_mapping) > 0
+    except Exception:
+        return False
+
+
 def _special_token_id_set(tok) -> set[int]:
     ids: set[int] = set()
     for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "unk_token_id"):
@@ -118,6 +128,108 @@ def _teacher_token_logprobs_aligned(
     results: list[torch.Tensor] = []
     for i, comp in enumerate(comp_list):
         results.append(gathered[i, : len(comp)].to(device=device, dtype=torch.float32))
+    return results
+
+
+@torch.no_grad()
+def _teacher_token_logprobs_span_aligned(
+    teacher_model,
+    teacher_tok,
+    student_tok,
+    special_ids: set[int],
+    messages: list[dict[str, str]],
+    comp_list: list[list[int]],
+    device: torch.device,
+    use_bf16: bool,
+) -> list[torch.Tensor]:
+    if not comp_list:
+        return []
+    t_device = next(teacher_model.parameters()).device
+    try:
+        prompt_text = teacher_tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    except Exception:
+        prompt_text = "\n".join(f"{m['role']}: {m['content']}" for m in messages) + "\nassistant: "
+    prompt_ids = teacher_tok(prompt_text, add_special_tokens=False).input_ids
+    results = [torch.zeros(len(c), dtype=torch.float32, device=device) for c in comp_list]
+    if not prompt_ids:
+        return results
+    max_len = int(getattr(getattr(teacher_model, "config", None), "max_position_embeddings", 8192) or 8192)
+    pad_id = int(getattr(getattr(teacher_model, "config", None), "pad_token_id", None) or getattr(teacher_tok, "pad_token_id", None) or 0)
+    built: list[tuple[int, list[int], int, int, list[int], list[tuple[int, int]], list[tuple[int, int]]]] = []
+    for idx, comp in enumerate(comp_list):
+        clean_pos = [i for i, tid in enumerate(comp) if tid not in special_ids]
+        if not clean_pos:
+            continue
+        clean_ids = [comp[i] for i in clean_pos]
+        prefixes = student_tok.batch_decode(
+            [clean_ids[: k + 1] for k in range(len(clean_ids))],
+            skip_special_tokens=False,
+            clean_up_tokenization_spaces=False,
+        )
+        full_text = prefixes[-1] if prefixes else ""
+        if not full_text:
+            continue
+        s_spans: list[tuple[int, int]] = []
+        prev = 0
+        for p in prefixes:
+            cur = max(prev, len(p))
+            s_spans.append((prev, cur))
+            prev = cur
+        t_enc = teacher_tok(full_text, add_special_tokens=False, return_offsets_mapping=True)
+        t_ids = list(t_enc.input_ids)
+        t_spans = list(t_enc.offset_mapping)
+        if not t_ids:
+            continue
+        if len(t_ids) >= max_len:
+            t_ids = t_ids[: max_len - 1]
+            t_spans = t_spans[: max_len - 1]
+        keep_p = max(1, max_len - len(t_ids))
+        p_ids = prompt_ids[-keep_p:]
+        full_ids = (p_ids + t_ids)[:max_len]
+        c_start = len(p_ids)
+        c_len = len(full_ids) - c_start
+        if c_len > 0:
+            built.append((idx, full_ids, c_start, c_len, clean_pos, s_spans, t_spans[:c_len]))
+    if not built:
+        return results
+    batch_max = max(len(item[1]) for item in built)
+    seq = torch.full((len(built), batch_max), pad_id, dtype=torch.long, device=t_device)
+    attn_mask = torch.zeros((len(built), batch_max), dtype=torch.long, device=t_device)
+    for b_i, (_, full_ids, _, _, _, _, _) in enumerate(built):
+        seq[b_i, : len(full_ids)] = torch.tensor(full_ids, dtype=torch.long, device=t_device)
+        attn_mask[b_i, : len(full_ids)] = 1
+    with torch.autocast(device_type=t_device.type, dtype=torch.bfloat16, enabled=(use_bf16 and t_device.type == "cuda")):
+        if isinstance(teacher_model, Model):
+            out = teacher_model(seq[:, :-1], key_padding_mask=attn_mask[:, :-1].bool(), use_cache=False)
+        else:
+            out = teacher_model(input_ids=seq[:, :-1], attention_mask=attn_mask[:, :-1], use_cache=False)
+        logits = out.logits if hasattr(out, "logits") else out
+    for b_i, (orig_idx, _, c_start, c_len, clean_pos, s_spans, t_spans) in enumerate(built):
+        c_logits = logits[b_i, c_start - 1 : c_start - 1 + c_len, :].float()
+        lps = F.log_softmax(c_logits, dim=-1)
+        tgt = seq[b_i, c_start : c_start + c_len].to(c_logits.device)
+        t_lp_list = lps.gather(-1, tgt.unsqueeze(-1)).squeeze(-1).detach().cpu().tolist()
+        if isinstance(t_lp_list, float):
+            t_lp_list = [t_lp_list]
+        proj = [0.0] * len(comp_list[orig_idx])
+        j = 0
+        n_t = len(t_spans)
+        for idx_clean, (sa, sb) in enumerate(s_spans):
+            if sb <= sa:
+                continue
+            while j < n_t and t_spans[j][1] <= sa:
+                j += 1
+            k = j
+            acc = 0.0
+            while k < n_t and t_spans[k][0] < sb:
+                ta, tb = t_spans[k]
+                if tb > ta:
+                    ov = min(sb, tb) - max(sa, ta)
+                    if ov > 0:
+                        acc += (ov / (tb - ta)) * float(t_lp_list[k])
+                k += 1
+            proj[clean_pos[idx_clean]] = acc
+        results[orig_idx] = torch.tensor(proj, dtype=torch.float32, device=device)
     return results
 
 
@@ -229,14 +341,14 @@ def train_opd(
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     teacher_name = getattr(cfg, "opd_teacher_model", None)
+    opd_overrides = {"use_mtp": False} if hasattr(cfg, "use_mtp") else {}
     if teacher_model is None and not teacher_name:
         if is_main:
             print("[opd] skipped: opd_teacher_model is not set")
-        return Model(Config(**{**vars(cfg), "use_mtp": False})).to(device)
+        return Model(Config(**{**vars(cfg), **opd_overrides})).to(device)
 
     torch.manual_seed(cfg.seed + 2048)
     ckpt_payload = torch.load(checkpoint, map_location=device, weights_only=False) if (checkpoint and os.path.exists(checkpoint)) else None
-    opd_overrides = {"use_mtp": False}
     if isinstance(ckpt_payload, dict) and isinstance(ckpt_payload.get("config"), dict):
         for k in ("max_seq_len", "rope_theta", "rope_scaling_factor", "rope_original_max_len", "rope_yarn_beta_fast", "rope_yarn_beta_slow"):
             if hasattr(cfg, k) and ckpt_payload["config"].get(k) is not None:
@@ -244,7 +356,7 @@ def train_opd(
     opd_cfg = Config(**{**vars(cfg), **opd_overrides})
     model = Model(opd_cfg).to(device)
     ref_model = Model(opd_cfg).to(device)
-    optimizer = build_adamw(model, lr=float(getattr(cfg, "opd_lr", 5e-6)), weight_decay=0.0)
+    optimizer = build_adamw(model, lr=float(getattr(cfg, "opd_lr", 8e-6)), weight_decay=0.0)
     start_step = 0
 
     if ckpt_payload is not None:
@@ -301,8 +413,15 @@ def train_opd(
         p.requires_grad_(False)
 
     aligned_tok = _tokenizers_compatible(tok, teacher_tok)
+    span_tok = (not aligned_tok) and _supports_span_projection(tok, teacher_tok)
+    dense_tok = aligned_tok or span_tok
     special_ids = _special_token_id_set(tok)
-    mode_tag = "token-level reverse-KL" if aligned_tok else "cross-tokenizer sequence reverse-KL"
+    if aligned_tok:
+        mode_tag = "token-level reverse-KL"
+    elif span_tok:
+        mode_tag = "span-projected token-level reverse-KL"
+    else:
+        mode_tag = "cross-tokenizer sequence reverse-KL"
     if is_main:
         print(f"[opd] mode={mode_tag} | teacher={teacher_name or type(teacher_model).__name__} | world={world}", flush=True)
 
@@ -344,11 +463,13 @@ def train_opd(
 
         for _ in range(local_prompts):
             try:
-                question, _, extra_sys = next(prompt_iter)
+                item = next(prompt_iter)
             except StopIteration:
                 stream_epoch += 1
                 prompt_iter = iter(_prompt_stream(opd_cfg, seed_offset=stream_epoch))
-                question, _, extra_sys = next(prompt_iter)
+                item = next(prompt_iter)
+            question = item[0]
+            extra_sys = item[2] if len(item) >= 3 else ""
             effort = effort_rng.choices(("low", "medium", "high"), weights=(0.3, 0.5, 0.2), k=1)[0]
             sys_content = effort_system_prompt(effort)
             if extra_sys:
@@ -372,7 +493,7 @@ def train_opd(
                 prompt_batches.append((prompt_ids, messages, comp_list))
                 local_seqs += len(comp_list)
                 for comp in comp_list:
-                    if aligned_tok:
+                    if dense_tok:
                         n_act = sum(0.0 if tid in special_ids else 1.0 for tid in comp)
                         local_active_tokens += max(1.0, n_act)
                     else:
@@ -397,6 +518,11 @@ def train_opd(
                         if aligned_tok:
                             teacher_logps = _teacher_token_logprobs_aligned(teacher_model, prompt_ids, comp_list, device, use_bf16)
                             seq_advs = None
+                        elif span_tok:
+                            teacher_logps = _teacher_token_logprobs_span_aligned(
+                                teacher_model, teacher_tok, tok, special_ids, messages, comp_list, device, use_bf16
+                            )
+                            seq_advs = None
                         else:
                             t_means = _teacher_seq_mean_logprobs_cross(teacher_model, teacher_tok, tok, messages, comp_list, use_bf16)
                             raw_advs = [tm - float(olp.mean().item()) if olp.numel() > 0 else 0.0 for tm, olp in zip(t_means, old_logps)]
@@ -413,7 +539,7 @@ def train_opd(
                                 continue
                             kl_tok = _kl_k3(new_lp, ref_lp)
                             ratio = torch.exp((new_lp - old_lp).clamp(min=-20.0, max=20.0))
-                            if aligned_tok and teacher_logps is not None:
+                            if dense_tok and teacher_logps is not None:
                                 t_lp = teacher_logps[idx_c][:n_tok]
                                 adv_tok = (t_lp - old_lp).clamp(min=-adv_clip, max=adv_clip)
                                 tok_mask = torch.tensor(
