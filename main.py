@@ -73,8 +73,9 @@ def main():
         dist.barrier()
 
     opd_active = bool(getattr(cfg, "opd_teacher_model", None))
-    if is_main and opd_active and stage_complete(cfg, "sft") and not stage_complete(cfg, "opd"):
-        print("Stage: opd")
+    if opd_active and stage_complete(cfg, "sft") and not stage_complete(cfg, "opd"):
+        if is_main:
+            print("Stage: opd")
         latest_opd, _, _ = stage_paths(cfg, "opd")
         checkpoint = latest_opd if os.path.exists(latest_opd) else stage_handoff_path(cfg, "sft")
         train_opd(cfg, tokenizer, device, checkpoint=checkpoint)

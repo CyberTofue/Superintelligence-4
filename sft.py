@@ -486,7 +486,7 @@ def _math_sft_stream(cfg: Config, seed_offset: int = 0):
     cache_dir = os.path.join(cfg.data_dir, "datasets")
     os.makedirs(cache_dir, exist_ok=True)
     datasets = [
-        load_dataset("EleutherAI/hendrycks_math", name=name, split="train", cache_dir=cache_dir)
+        _sft_split_train_val(load_dataset("EleutherAI/hendrycks_math", name=name, split="train", cache_dir=cache_dir), 32, take_val=False)
         for name in _SFT_MATH_CONFIGS
     ]
     epoch = 0
@@ -567,7 +567,7 @@ def _arc_sft_stream(cfg: Config, seed_offset: int = 0):
     cache_dir = os.path.join(cfg.data_dir, "datasets")
     os.makedirs(cache_dir, exist_ok=True)
     datasets = [
-        load_dataset("allenai/ai2_arc", name=name, split="train", cache_dir=cache_dir)
+        _sft_split_train_val(load_dataset("allenai/ai2_arc", name=name, split="train", cache_dir=cache_dir), 64, take_val=False)
         for name in ("ARC-Challenge", "ARC-Easy")
     ]
     epoch = 0
@@ -681,8 +681,26 @@ def _procedural_chat_sft_stream(cfg: Config, seed_offset: int = 0):
         ("who are you", "I'm Superintelligence 4, a 1.20B-parameter reasoning model."),
         ("what model are you", "Superintelligence 4 (1.20B parameters)."),
     ]
+    one_word_facts = [
+        ("Reply with one word only: What is the capital of France?", "Paris"),
+        ("Answer in a single word: Is 17 a prime number (Yes or No)?", "Yes"),
+        ("One word only: What planet is known as the Red Planet?", "Mars"),
+        ("Respond with one word: What is the chemical symbol for gold?", "Au"),
+        ("Choose one word only (hot or cold): What is ice?", "cold"),
+    ]
+    json_actions = [
+        ("search", "quantum error correction"),
+        ("calculate", "17 + 24"),
+        ("open_file", "config.py"),
+        ("summarize", "quarterly report"),
+        ("fetch_status", "cluster-node-3"),
+    ]
     while True:
-        kind = rng.choices(["greet", "identity", "power_chain", "percent", "rate", "linear"], weights=[0.06, 0.04, 0.30, 0.22, 0.19, 0.19], k=1)[0]
+        kind = rng.choices(
+            ["greet", "identity", "direct_constraint", "json_mode", "carry_arith", "power_chain", "percent", "rate", "linear"],
+            weights=[0.05, 0.04, 0.08, 0.08, 0.14, 0.22, 0.15, 0.12, 0.12],
+            k=1,
+        )[0]
         if kind == "greet":
             q, a = rng.choice(greetings)
             yield [{"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
@@ -693,6 +711,29 @@ def _procedural_chat_sft_stream(cfg: Config, seed_offset: int = 0):
                 yield [{"role": "user", "content": gq}, {"role": "assistant", "content": ga}, {"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
             else:
                 yield [{"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
+        elif kind == "direct_constraint":
+            q, a = rng.choice(one_word_facts)
+            yield [{"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
+        elif kind == "json_mode":
+            act, tgt = rng.choice(json_actions)
+            pri = rng.randint(1, 5)
+            payload = json.dumps({"action": act, "target": tgt, "priority": pri}, ensure_ascii=False)
+            q = f"Return valid JSON only with keys \"action\", \"target\", and \"priority\" for action '{act}' on '{tgt}' with priority {pri}. Do not include markdown fences or extra text."
+            r = f"Constructing exact JSON object with action='{act}', target='{tgt}', and priority={pri}."
+            yield [{"role": "user", "content": q}, {"role": "assistant", "content": f"<think>\n{r}\n</think>\n\n{payload}"}], "", ""
+        elif kind == "carry_arith":
+            a = rng.randint(14, 489)
+            b = rng.randint(17, 489)
+            if rng.random() < 0.6:
+                val = a + b
+                q = rng.choice([f"What is {a} + {b}?", f"Compute {a} + {b}. Reply with the number only."])
+                r = f"Add {a} and {b}: ({a // 10 * 10} + {b // 10 * 10}) + ({a % 10} + {b % 10}) = {(a // 10 + b // 10) * 10} + {a % 10 + b % 10} = {val}."
+            else:
+                hi, lo = max(a, b) + rng.randint(5, 60), min(a, b)
+                val = hi - lo
+                q = rng.choice([f"What is {hi} - {lo}?", f"Compute {hi} - {lo}. Reply with the number only."])
+                r = f"Subtract {lo} from {hi}: {hi} - {lo} = {val}."
+            yield [{"role": "user", "content": q}, {"role": "assistant", "content": f"<think>\n{r}\n</think>\n\n{val}"}], "", ""
         elif kind == "power_chain":
             n = rng.randint(2, 20)
             exp = rng.choice([2, 2, 3])
@@ -1365,7 +1406,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     sft_overrides = {"use_mtp": False}
     if isinstance(ckpt, dict) and isinstance(ckpt.get("config"), dict):
         for k in ("max_seq_len", "rope_theta", "rope_scaling_factor", "rope_original_max_len", "rope_yarn_beta_fast", "rope_yarn_beta_slow"):
-            if ckpt["config"].get(k) is not None:
+            if hasattr(cfg, k) and ckpt["config"].get(k) is not None:
                 sft_overrides[k] = ckpt["config"][k]
     sft_cfg = Config(**{**vars(cfg), **sft_overrides})
     raw_model = Model(sft_cfg).to(device)

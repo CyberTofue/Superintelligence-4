@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import inspect
 import math
 import os
@@ -49,7 +50,7 @@ def _dist_info() -> tuple[int, int, int, bool]:
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     if not dist.is_initialized():
         backend = "nccl" if torch.cuda.is_available() else "gloo"
-        dist.init_process_group(backend=backend)
+        dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=2))
     return rank, world, local_rank, True
 
 
@@ -518,7 +519,8 @@ def _run_lm_stage(
                 print(f"[{stage}] torch.compile skipped: {type(exc).__name__}: {exc}")
             train_model = raw_model
             use_compile = False
-    if is_ddp:
+    use_chunked_ddp = is_ddp and (cfg.max_seq_len > 4096)
+    if is_ddp and not use_chunked_ddp:
         ddp_kwargs = {"device_ids": [local_rank]} if device.type == "cuda" else {}
         train_model = DDP(train_model, **ddp_kwargs)
     use_flex = use_compile
@@ -570,7 +572,7 @@ def _run_lm_stage(
                         print(f"[{stage}] flex_attention disabled: {type(exc).__name__}: {exc}")
                     use_flex = False
                     block_masks = None
-            sync_ctx = train_model.no_sync() if (is_ddp and micro_idx < grad_accum - 1) else contextlib.nullcontext()
+            sync_ctx = train_model.no_sync() if (is_ddp and not use_chunked_ddp and micro_idx < grad_accum - 1) else contextlib.nullcontext()
             with sync_ctx:
                 try:
                     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
@@ -585,7 +587,7 @@ def _run_lm_stage(
                             print(f"[{stage}] compiled step failed ({type(exc).__name__}: {exc}), falling back to eager")
                         use_compile = False
                         use_flex = False
-                        train_model = DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None) if is_ddp else raw_model
+                        train_model = DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None) if (is_ddp and not use_chunked_ddp) else raw_model
                         for opt in optimizers:
                             opt.zero_grad(set_to_none=True)
                         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
@@ -607,6 +609,13 @@ def _run_lm_stage(
             for p in raw_model.parameters():
                 if p.grad is not None:
                     p.grad.mul_(scale)
+        if use_chunked_ddp:
+            for p in raw_model.parameters():
+                if p.requires_grad:
+                    if p.grad is None:
+                        p.grad = torch.zeros_like(p)
+                    dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                    p.grad.div_(world)
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip)
         for opt in optimizers:
             opt.step()

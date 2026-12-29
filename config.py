@@ -49,7 +49,7 @@ class Config:
     muon_normuon: bool = True
     muon_beta2: float = 0.95
     warmup_steps: int = 2000
-    cooldown_fraction: float = 0.1
+    cooldown_fraction: float = 0.15
     phase1_fraction: float = 0.7
     total_tokens: int = 1_000_000_000_000
 
