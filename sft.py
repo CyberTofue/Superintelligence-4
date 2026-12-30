@@ -722,17 +722,31 @@ def _procedural_chat_sft_stream(cfg: Config, seed_offset: int = 0):
             r = f"Constructing exact JSON object with action='{act}', target='{tgt}', and priority={pri}."
             yield [{"role": "user", "content": q}, {"role": "assistant", "content": f"<think>\n{r}\n</think>\n\n{payload}"}], "", ""
         elif kind == "carry_arith":
-            a = rng.randint(14, 489)
-            b = rng.randint(17, 489)
-            if rng.random() < 0.6:
+            mode = rng.choices(["add", "sub", "mul"], weights=[0.45, 0.30, 0.25], k=1)[0]
+            if mode == "add":
+                a = rng.randint(14, 689)
+                b = rng.randint(17, 689)
                 val = a + b
+                a_hi, a_lo = (a // 10) * 10, a % 10
+                b_hi, b_lo = (b // 10) * 10, b % 10
                 q = rng.choice([f"What is {a} + {b}?", f"Compute {a} + {b}. Reply with the number only."])
-                r = f"Add {a} and {b}: ({a // 10 * 10} + {b // 10 * 10}) + ({a % 10} + {b % 10}) = {(a // 10 + b // 10) * 10} + {a % 10 + b % 10} = {val}."
-            else:
-                hi, lo = max(a, b) + rng.randint(5, 60), min(a, b)
+                r = f"Split tens and ones: ({a_hi} + {b_hi}) + ({a_lo} + {b_lo}) = {a_hi + b_hi} + {a_lo + b_lo} = {val}."
+            elif mode == "sub":
+                lo = rng.randint(16, 489)
+                hi = lo + rng.randint(14, 489)
                 val = hi - lo
+                lo_hi, lo_lo = (lo // 10) * 10, lo % 10
+                mid = hi - lo_hi
                 q = rng.choice([f"What is {hi} - {lo}?", f"Compute {hi} - {lo}. Reply with the number only."])
-                r = f"Subtract {lo} from {hi}: {hi} - {lo} = {val}."
+                r = f"Subtract tens then ones: {hi} - {lo_hi} = {mid}, then {mid} - {lo_lo} = {val}."
+            else:
+                a = rng.randint(12, 49)
+                b = rng.randint(12, 39)
+                val = a * b
+                b_hi, b_lo = (b // 10) * 10, b % 10
+                p_hi, p_lo = a * b_hi, a * b_lo
+                q = rng.choice([f"What is {a} * {b}?", f"Compute {a} * {b}. Reply with the number only."])
+                r = f"Distribute {b} = {b_hi} + {b_lo}: {a} * {b_hi} = {p_hi} and {a} * {b_lo} = {p_lo}, so {p_hi} + {p_lo} = {val}."
             yield [{"role": "user", "content": q}, {"role": "assistant", "content": f"<think>\n{r}\n</think>\n\n{val}"}], "", ""
         elif kind == "power_chain":
             n = rng.randint(2, 20)
@@ -1484,17 +1498,18 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     train_model.train()
     start = time.time()
 
-    def _run_sft_micro(m, xb_in: torch.Tensor, yb_in: torch.Tensor, b_masks, accum_steps: int, sync_final: bool) -> tuple[float, int, int]:
+    def _run_sft_micro(m, xb_in: torch.Tensor, yb_in: torch.Tensor, b_masks, denom: float, sync_final: bool) -> tuple[float, int, int]:
         if use_chunked_sft:
             sync_ctx = m.no_sync() if (is_ddp and not use_chunked_ddp and not sync_final) else contextlib.nullcontext()
             with sync_ctx:
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                     hidden = m(xb_in, block_masks=b_masks, return_hidden=True) if b_masks is not None else m(xb_in, return_hidden=True)
                     raw_loss, correct, n_toks = _chunked_ce_and_acc(raw_model, hidden[:, :-1, :], yb_in[:, 1:])
-                    loss = raw_loss / accum_steps
+                    tok_sum = raw_loss * float(n_toks) if n_toks > 0 else raw_loss
+                    loss = tok_sum / denom
                 loss.backward()
-            loss_val = float(raw_loss.item())
-            del hidden, raw_loss, loss
+            loss_val = float(tok_sum.item())
+            del hidden, raw_loss, tok_sum, loss
             return loss_val, correct, n_toks
         chunk_size = xb_in.shape[0]
         if b_masks is None and cfg.sliding_window > 0 and xb_in.shape[1] > cfg.sliding_window and chunk_size > 4:
@@ -1506,25 +1521,24 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                     logits = m(xb_in, block_masks=b_masks) if b_masks is not None else m(xb_in)
                     shift_logits = logits[:, :-1, :]
                     shift_labels = yb_in[:, 1:]
-                    raw_loss = F.cross_entropy(
+                    tok_sum = F.cross_entropy(
                         shift_logits.reshape(-1, shift_logits.size(-1)),
                         shift_labels.reshape(-1),
                         ignore_index=-100,
+                        reduction="sum",
                     )
-                    loss = raw_loss / accum_steps
+                    loss = tok_sum / denom
                 loss.backward()
             with torch.no_grad():
                 mask = shift_labels != -100
-                loss_val = raw_loss.item()
+                loss_val = float(tok_sum.item())
                 correct = int(((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum().item())
                 n_toks = int(mask.sum().item())
-            del logits, shift_logits, shift_labels, raw_loss, loss
+            del logits, shift_logits, shift_labels, tok_sum, loss
             return loss_val, correct, n_toks
-        total_valid = int((yb_in[:, 1:] != -100).sum().item())
-        if total_valid == 0:
-            return 0.0, 0, 0
         sum_loss = 0.0
         total_correct = 0
+        total_valid = 0
         for c0 in range(0, xb_in.shape[0], chunk_size):
             cx = xb_in[c0 : c0 + chunk_size]
             cy = yb_in[c0 : c0 + chunk_size]
@@ -1541,76 +1555,89 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
                         ignore_index=-100,
                         reduction="sum",
                     )
-                    loss = chunk_sum / (total_valid * accum_steps)
+                    loss = chunk_sum / denom
                 loss.backward()
             with torch.no_grad():
                 mask = shift_labels != -100
-                sum_loss += chunk_sum.item()
+                sum_loss += float(chunk_sum.item())
                 total_correct += int(((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum().item())
+                total_valid += int(mask.sum().item())
             del logits, shift_logits, shift_labels, chunk_sum, loss
-        return sum_loss / total_valid, total_correct, total_valid
+        return sum_loss, total_correct, total_valid
 
     for step in range(start_step + 1, total_steps + 1):
         mult = _lr_multiplier(step, total_steps, warmup_steps, min_ratio, 0.0)
         for group in optimizer.param_groups:
             group["lr"] = cfg.sft_lr * mult
         optimizer.zero_grad(set_to_none=True)
-        step_loss = 0.0
-        step_correct = 0
-        step_tokens = 0
-        micro_done = 0
-        for micro_idx in range(grad_accum):
+        micro_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for _ in range(grad_accum):
             try:
-                xb, yb = next(loader)
+                xb_cpu, yb_cpu = next(loader)
             except StopIteration:
                 loader = iter(_sft_batches(cfg, tok, seed_offset=step + rank * 100_003))
                 try:
-                    xb, yb = next(loader)
+                    xb_cpu, yb_cpu = next(loader)
                 except StopIteration:
                     break
-            xb = xb.to(device, non_blocking=True)
-            yb = yb.to(device, non_blocking=True)
-            block_masks = None
-            if use_flex:
-                seq_len = int(xb.shape[1])
-                if seq_len not in flex_cache:
-                    try:
-                        flex_cache[seq_len] = build_flex_masks(xb, cfg)
-                    except Exception as exc:
+            micro_batches.append((xb_cpu, yb_cpu))
+        if not micro_batches:
+            break
+        local_valid = sum(int((yb_cpu[:, 1:] != -100).sum().item()) for _, yb_cpu in micro_batches)
+        if is_ddp:
+            tok_cnt = torch.tensor([float(local_valid)], device=device, dtype=torch.float64)
+            dist.all_reduce(tok_cnt, op=dist.ReduceOp.SUM)
+            global_valid = max(1.0, float(tok_cnt[0].item()))
+        else:
+            global_valid = max(1.0, float(local_valid))
+        denom = max(1e-8, global_valid / float(world))
+        step_loss_sum = 0.0
+        step_correct = 0
+        step_tokens = 0
+        micro_total = len(micro_batches)
+        while True:
+            step_loss_sum = 0.0
+            step_correct = 0
+            step_tokens = 0
+            fell_back = False
+            for micro_idx, (xb_cpu, yb_cpu) in enumerate(micro_batches):
+                xb = xb_cpu.to(device, non_blocking=True)
+                yb = yb_cpu.to(device, non_blocking=True)
+                block_masks = None
+                if use_flex:
+                    seq_len = int(xb.shape[1])
+                    if seq_len not in flex_cache:
+                        try:
+                            flex_cache[seq_len] = build_flex_masks(xb, cfg)
+                        except Exception as exc:
+                            if is_main:
+                                print(f"[sft] flex_attention disabled: {type(exc).__name__}: {exc}")
+                            use_flex = False
+                            flex_cache.clear()
+                    if use_flex:
+                        block_masks = flex_cache.get(seq_len)
+                sync_final = (not is_ddp) or (micro_idx == micro_total - 1)
+                try:
+                    m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, block_masks, denom, sync_final)
+                except Exception as exc:
+                    if use_compile:
                         if is_main:
-                            print(f"[sft] flex_attention disabled: {type(exc).__name__}: {exc}")
+                            print(f"[sft] compiled step failed ({type(exc).__name__}: {exc}), falling back to eager")
+                        use_compile = False
                         use_flex = False
                         flex_cache.clear()
-                if use_flex:
-                    block_masks = flex_cache.get(seq_len)
-            sync_final = (not is_ddp) or (micro_idx == grad_accum - 1)
-            try:
-                m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, block_masks, grad_accum, sync_final)
-            except Exception as exc:
-                if use_compile:
-                    if is_main:
-                        print(f"[sft] compiled step failed ({type(exc).__name__}: {exc}), falling back to eager")
-                    use_compile = False
-                    use_flex = False
-                    flex_cache.clear()
-                    train_model = DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None) if (is_ddp and not use_chunked_ddp) else raw_model
-                    optimizer.zero_grad(set_to_none=True)
-                    if device.type == "cuda":
-                        torch.cuda.empty_cache()
-                    m_loss, m_correct, m_tokens = _run_sft_micro(train_model, xb, yb, None, grad_accum, sync_final)
-                else:
+                        train_model = DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None) if (is_ddp and not use_chunked_ddp) else raw_model
+                        optimizer.zero_grad(set_to_none=True)
+                        if device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        fell_back = True
+                        break
                     raise
-            step_loss += m_loss
-            step_correct += m_correct
-            step_tokens += m_tokens
-            micro_done += 1
-        if micro_done == 0:
-            break
-        if micro_done < grad_accum:
-            scale = grad_accum / micro_done
-            for p in raw_model.parameters():
-                if p.grad is not None:
-                    p.grad.mul_(scale)
+                step_loss_sum += m_loss
+                step_correct += m_correct
+                step_tokens += m_tokens
+            if not fell_back:
+                break
         if use_chunked_ddp:
             for p in raw_model.parameters():
                 if p.requires_grad:
@@ -1621,13 +1648,13 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip)
         optimizer.step()
         if is_ddp:
-            stats = torch.tensor([step_loss, float(step_correct), float(step_tokens), float(micro_done)], device=device, dtype=torch.float64)
+            stats = torch.tensor([step_loss_sum, float(step_correct), float(step_tokens)], device=device, dtype=torch.float64)
             dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-            g_loss, g_correct, g_tokens, g_micro = float(stats[0].item()), int(stats[1].item()), int(stats[2].item()), max(1, int(stats[3].item()))
+            g_loss_sum, g_correct, g_tokens = float(stats[0].item()), int(stats[1].item()), int(stats[2].item())
         else:
-            g_loss, g_correct, g_tokens, g_micro = step_loss, step_correct, step_tokens, micro_done
+            g_loss_sum, g_correct, g_tokens = step_loss_sum, step_correct, step_tokens
         tokens_seen += g_tokens
-        avg_loss = g_loss / g_micro
+        avg_loss = g_loss_sum / max(1, g_tokens)
         avg_acc = g_correct / max(1, g_tokens)
         if is_main and (step == 1 or step % cfg.log_interval == 0 or step == total_steps):
             elapsed = max(time.time() - start, 1e-9)

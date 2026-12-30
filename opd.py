@@ -471,6 +471,8 @@ def train_opd(
         local_active_tokens = 0.0
         cand_prompts: list[list[int]] = []
         cand_messages: list[list[dict[str, str]]] = []
+        cand_t_prompts: list[list[int]] = []
+        native_teacher = not isinstance(teacher_model, Model)
 
         for _ in range(local_prompts):
             try:
@@ -486,10 +488,24 @@ def train_opd(
             if extra_sys:
                 sys_content = f"{sys_content}\n\n{extra_sys}"
             messages = [{"role": "system", "content": sys_content}, {"role": "user", "content": question}]
+            t_messages = (
+                [{"role": "system", "content": extra_sys}, {"role": "user", "content": question}]
+                if extra_sys
+                else [{"role": "user", "content": question}]
+            ) if native_teacher else messages
             prompt_text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
             prompt_ids = tok(prompt_text, add_special_tokens=False).input_ids[-max_prompt:]
+            if aligned_tok and native_teacher:
+                try:
+                    t_text = teacher_tok.apply_chat_template(t_messages, tokenize=False, add_generation_prompt=True)
+                except Exception:
+                    t_text = prompt_text
+                t_prompt_ids = teacher_tok(t_text, add_special_tokens=False).input_ids[-max_prompt:] or prompt_ids
+            else:
+                t_prompt_ids = prompt_ids
             cand_prompts.append(prompt_ids)
-            cand_messages.append(messages)
+            cand_messages.append(t_messages)
+            cand_t_prompts.append(t_prompt_ids)
 
         was_tr = model.training
         model.eval()
@@ -497,11 +513,11 @@ def train_opd(
         if was_tr:
             model.train()
 
-        prompt_batches: list[tuple[list[int], list[dict[str, str]], list[list[int]]]] = []
-        for prompt_ids, messages, comp_group in zip(cand_prompts, cand_messages, sampled_groups):
+        prompt_batches: list[tuple[list[int], list[int], list[dict[str, str]], list[list[int]]]] = []
+        for prompt_ids, t_prompt_ids, t_messages, comp_group in zip(cand_prompts, cand_t_prompts, cand_messages, sampled_groups):
             comp_list = [c for c in comp_group if len(c) > 0]
             if comp_list:
-                prompt_batches.append((prompt_ids, messages, comp_list))
+                prompt_batches.append((prompt_ids, t_prompt_ids, t_messages, comp_list))
                 local_seqs += len(comp_list)
                 for comp in comp_list:
                     if dense_tok:
@@ -521,7 +537,7 @@ def train_opd(
 
         if global_seqs > 0:
             if local_seqs > 0:
-                for prompt_ids, messages, comp_list in prompt_batches:
+                for prompt_ids, t_prompt_ids, messages, comp_list in prompt_batches:
                     with torch.no_grad():
                         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                             old_logps = [lp.detach() for lp in _completion_logprobs_batch(model, prompt_ids, comp_list, device)]
@@ -530,7 +546,7 @@ def train_opd(
                             else:
                                 ref_logps = old_logps
                         if aligned_tok:
-                            teacher_logps = _teacher_token_logprobs_aligned(teacher_model, prompt_ids, comp_list, device, use_bf16)
+                            teacher_logps = _teacher_token_logprobs_aligned(teacher_model, t_prompt_ids, comp_list, device, use_bf16)
                             seq_advs = None
                         elif span_tok:
                             teacher_logps = _teacher_token_logprobs_span_aligned(
