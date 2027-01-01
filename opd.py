@@ -68,6 +68,18 @@ def _load_teacher_model(teacher_name: str, device: torch.device, use_bf16: bool,
             dtype=dtype,
         ).to(device)
         return teacher_model, teacher_tok
+    try:
+        import accelerate
+        has_accelerate = accelerate is not None
+    except ImportError:
+        has_accelerate = False
+    if not has_accelerate:
+        teacher_model = AutoModelForCausalLM.from_pretrained(
+            teacher_name,
+            trust_remote_code=True,
+            dtype=dtype,
+        ).to(device)
+        return teacher_model, teacher_tok
     if is_ddp:
         try:
             teacher_model = AutoModelForCausalLM.from_pretrained(
