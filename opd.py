@@ -173,20 +173,32 @@ def _teacher_token_logprobs_span_aligned(
         if not clean_pos:
             continue
         clean_ids = [comp[i] for i in clean_pos]
-        prefixes = student_tok.batch_decode(
-            [clean_ids[: k + 1] for k in range(len(clean_ids))],
-            skip_special_tokens=False,
-            clean_up_tokenization_spaces=False,
-        )
-        full_text = prefixes[-1] if prefixes else ""
+        full_text = student_tok.decode(clean_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
         if not full_text:
             continue
-        s_spans: list[tuple[int, int]] = []
-        prev = 0
-        for p in prefixes:
-            cur = max(prev, len(p))
-            s_spans.append((prev, cur))
-            prev = cur
+        s_spans: list[tuple[int, int]] | None = None
+        if bool(getattr(student_tok, "is_fast", False)):
+            try:
+                s_enc = student_tok(full_text, add_special_tokens=False, return_offsets_mapping=True)
+                if len(s_enc.input_ids) == len(clean_ids):
+                    s_spans = list(s_enc.offset_mapping)
+            except Exception:
+                s_spans = None
+        if s_spans is None:
+            prefixes = student_tok.batch_decode(
+                [clean_ids[: k + 1] for k in range(len(clean_ids))],
+                skip_special_tokens=False,
+                clean_up_tokenization_spaces=False,
+            )
+            full_text = prefixes[-1] if prefixes else ""
+            if not full_text:
+                continue
+            s_spans = []
+            prev = 0
+            for p in prefixes:
+                cur = max(prev, len(p))
+                s_spans.append((prev, cur))
+                prev = cur
         t_enc = teacher_tok(full_text, add_special_tokens=False, return_offsets_mapping=True)
         t_ids = list(t_enc.input_ids)
         t_spans = list(t_enc.offset_mapping)
